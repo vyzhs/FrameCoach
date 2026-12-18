@@ -24,8 +24,8 @@ jobs:
       - name: Install dependencies
         run: |
           rm -rf node_modules
-          npm install --no-audit --no-fund --legacy-peer-deps
-          npm install --no-save --no-audit --no-fund --legacy-peer-deps react-native-nitro-modules react-native-nitro-image
+          npm uninstall --no-save react-native-nitro-modules react-native-nitro-image || true
+          npm install --no-save --no-audit --no-fund --legacy-peer-deps react-native-vision-camera@4.6.4
           ls -la node_modules/react-native-vision-camera/lib || true
 
       - name: Generate native iOS project
