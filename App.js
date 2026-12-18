@@ -1,20 +1,3124 @@
-import { StatusBar } from 'expo-status-bar';
-import { StyleSheet, Text, View } from 'react-native';
+import React, { memo, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  ActivityIndicator,
+  Animated,
+  Dimensions,
+  Easing,
+  Image,
+  PanResponder,
+  StatusBar,
+  StyleSheet,
+  Text,
+  TouchableOpacity,
+  View,
+} from 'react-native';
+import {
+  Camera,
+  useCameraDevice,
+  useCameraFormat,
+  useCameraPermission,
+  useMicrophonePermission,
+} from 'react-native-vision-camera';
+import { BlurView } from 'expo-blur';
+import { DeviceMotion } from 'expo-sensors';
+import { Ionicons } from '@expo/vector-icons';
+import Svg, { Line, Path, Rect } from 'react-native-svg';
+import * as ImagePicker from 'expo-image-picker';
+import * as ImageManipulator from 'expo-image-manipulator';
+import * as MediaLibrary from 'expo-media-library';
+import * as Haptics from 'expo-haptics';
+import { analyzeFrame } from './geminiService';
+
+const { width: SCREEN_W, height: SCREEN_H } = Dimensions.get('window');
+
+const BASE_FOCAL_RATIO = 0.82;
+
+const ASPECT_OPTIONS = {
+  '4:3': { label: '4:3', wh: 3 / 4, prompt: '3:4 vertical portrait' },
+  '16:9': { label: '16:9', wh: 9 / 16, prompt: '9:16 vertical portrait' },
+  '1:1': { label: '1:1', wh: 1, prompt: '1:1 square' },
+};
+
+const RESOLUTION_OPTIONS = [
+  { key: '24', label: '24 MP' },
+  { key: '48', label: '48 MP' },
+];
+
+const VIDEO_RES_OPTIONS = [
+  { key: '1080p', label: '1080p', badge: 'HD', dims: { width: 1920, height: 1080 } },
+  { key: '2160p', label: '4K', badge: '4K', dims: { width: 3840, height: 2160 } },
+];
+
+const VIDEO_FPS_OPTIONS = [30, 60, 120];
+
+const FLASH_OPTIONS = [
+  { key: 'auto', label: 'AUTO' },
+  { key: 'on', label: 'ON' },
+  { key: 'off', label: 'OFF' },
+];
+
+const TIMER_OPTIONS = [
+  { key: 0, label: 'OFF' },
+  { key: 3, label: '3s' },
+  { key: 5, label: '5s' },
+  { key: 10, label: '10s' },
+];
+
+const GRID_OPTIONS = [
+  { key: 'off', label: 'OFF' },
+  { key: 'thirds', label: '3×3' },
+  { key: 'spiral', label: 'SPIRAL' },
+  { key: 'center', label: 'CENTER' },
+  { key: 'diags', label: 'DIAGS' },
+];
+
+const GHOST_OPACITY_STEPS = Array.from({ length: 14 }, (_, i) => Number((0.1 + i * 0.05).toFixed(2)));
+const GHOST_DEFAULT_IDX = 5; // 35%
+
+const EV_STEPS = Array.from({ length: 41 }, (_, i) => Number((-2.0 + i * 0.1).toFixed(1)));
+const EV_DEFAULT_IDX = 20; // 0.0 EV
+
+const NAV_MODES = [
+  { key: 'video', label: 'VIDEO' },
+  { key: 'photo', label: 'PHOTO' },
+];
+const NAV_ITEM_W = 70;
+
+const DIRECTION_ARROWS = {
+  up: '↑',
+  down: '↓',
+  left: '←',
+  right: '→',
+  zoom_in: '⊕',
+  zoom_out: '⊖',
+  hold: '✓',
+};
+
+const ZOOM_DETENTS = [0.5, 1, 2, 4, 8];
+const DIAL_RADIUS = SCREEN_W * 0.62;
+const DEG_PER_DOUBLING = 28;
+
+const GOLDEN_SPIRAL_PATH =
+  'M 0 0 ' +
+  'A 100 100 0 0 1 100 100 ' +
+  'A 61.803 61.803 0 0 1 38.197 161.803 ' +
+  'A 38.197 38.197 0 0 1 0 123.607 ' +
+  'A 23.607 23.607 0 0 1 23.607 100 ' +
+  'A 14.590 14.590 0 0 1 38.197 114.590 ' +
+  'A 9.017 9.017 0 0 1 29.180 123.607 ' +
+  'A 5.573 5.573 0 0 1 23.607 118.034';
+
+const buildDialTicks = () => {
+  const ticks = [];
+  const addRange = (start, end, step) => {
+    for (let z = start; z < end - 0.001; z += step) {
+      const val = Number(z.toFixed(2));
+      const major = ZOOM_DETENTS.includes(val);
+      ticks.push({
+        id: String(val),
+        val,
+        angle: Math.log2(val) * DEG_PER_DOUBLING,
+        major,
+        label: major ? (val === 0.5 ? '0.5' : String(val)) : null,
+        mm: val === 0.5 ? '13MM' : val === 1 ? '26MM' : val === 2 ? '52MM' : null,
+      });
+    }
+  };
+  addRange(0.5, 1.0, 0.05);
+  addRange(1.0, 2.0, 0.1);
+  addRange(2.0, 4.0, 0.2);
+  addRange(4.0, 8.05, 0.4);
+  return ticks;
+};
+const DIAL_TICKS = buildDialTicks();
+
+function ensureFileUri(path) {
+  if (!path) return '';
+  return path.startsWith('file://') ? path : `file://${path}`;
+}
+
+function buildRotationMatrix(alpha, beta, gamma) {
+  const cz = Math.cos(alpha), sz = Math.sin(alpha);
+  const cx = Math.cos(beta), sx = Math.sin(beta);
+  const cy = Math.cos(gamma), sy = Math.sin(gamma);
+  return [
+    cz * cy - sz * sx * sy, -sz * cx, cz * sy + sz * sx * cy,
+    sz * cy + cz * sx * sy, cz * cx, sz * sy - cz * sx * cy,
+    -cx * sy, sx, cx * cy,
+  ];
+}
+
+function mulMatVec(R, v) {
+  return [
+    R[0] * v[0] + R[1] * v[1] + R[2] * v[2],
+    R[3] * v[0] + R[4] * v[1] + R[5] * v[2],
+    R[6] * v[0] + R[7] * v[1] + R[8] * v[2],
+  ];
+}
+
+function mulMatTVec(R, v) {
+  return [
+    R[0] * v[0] + R[3] * v[1] + R[6] * v[2],
+    R[1] * v[0] + R[4] * v[1] + R[7] * v[2],
+    R[2] * v[0] + R[5] * v[1] + R[8] * v[2],
+  ];
+}
+
+function getAspectCrop(imgW, imgH, targetWH) {
+  const imgWH = imgW / imgH;
+  if (imgWH > targetWH) {
+    const cropH = imgH;
+    const cropW = Math.round(cropH * targetWH);
+    return {
+      originX: Math.max(0, Math.round((imgW - cropW) / 2)),
+      originY: 0,
+      width: Math.min(imgW, cropW),
+      height: cropH,
+    };
+  }
+  const cropW = imgW;
+  const cropH = Math.round(cropW / targetWH);
+  return {
+    originX: 0,
+    originY: Math.max(0, Math.round((imgH - cropH) / 2)),
+    width: cropW,
+    height: Math.min(imgH, cropH),
+  };
+}
+
+function formatRecTime(sec) {
+  const m = String(Math.floor(sec / 60)).padStart(2, '0');
+  const s = String(sec % 60).padStart(2, '0');
+  return `${m}:${s}`;
+}
+
+function formatEv(val) {
+  if (Math.abs(val) < 0.05) return '0.0';
+  return val > 0 ? `+${val.toFixed(1)}` : val.toFixed(1);
+}
+
+const AspectBracketIcon = memo(function AspectBracketIcon({ label, active, size = 34 }) {
+  const color = active ? '#FFD60A' : 'rgba(255,255,255,0.92)';
+  const b = 1.5;
+  const len = 6.5;
+  return (
+    <View style={{ width: size + 8, height: size - 4, justifyContent: 'center', alignItems: 'center' }}>
+      <View style={{ position: 'absolute', top: 0, left: 0, width: len, height: len, borderTopWidth: b, borderLeftWidth: b, borderColor: color, borderTopLeftRadius: 3 }} />
+      <View style={{ position: 'absolute', top: 0, right: 0, width: len, height: len, borderTopWidth: b, borderRightWidth: b, borderColor: color, borderTopRightRadius: 3 }} />
+      <View style={{ position: 'absolute', bottom: 0, left: 0, width: len, height: len, borderBottomWidth: b, borderLeftWidth: b, borderColor: color, borderBottomLeftRadius: 3 }} />
+      <View style={{ position: 'absolute', bottom: 0, right: 0, width: len, height: len, borderBottomWidth: b, borderRightWidth: b, borderColor: color, borderBottomRightRadius: 3 }} />
+      <Text style={{ color, fontSize: 11.5, fontWeight: '500', fontVariant: ['tabular-nums'], letterSpacing: -0.2 }}>
+        {label}
+      </Text>
+    </View>
+  );
+});
+
+const SixDotsIcon = memo(function SixDotsIcon() {
+  return (
+    <View style={styles.sixDotsWrap}>
+      <View style={styles.sixDotsRow}>
+        <View style={styles.sixDot} />
+        <View style={styles.sixDot} />
+        <View style={styles.sixDot} />
+      </View>
+      <View style={styles.sixDotsRow}>
+        <View style={styles.sixDot} />
+        <View style={styles.sixDot} />
+        <View style={styles.sixDot} />
+      </View>
+    </View>
+  );
+});
+
+const AlwaysOnLevel = memo(function AlwaysOnLevel({
+  enabled,
+  hidden,
+  isFlatLay,
+  isDeadLevel,
+  horizonVisible,
+  rollAnim,
+  flatXAnim,
+  flatYAnim,
+  centerTop,
+}) {
+  if (!enabled || hidden) return null;
+
+  const rotateStr = rollAnim.interpolate({
+    inputRange: [-45, 45],
+    outputRange: ['-45deg', '45deg'],
+    extrapolate: 'clamp',
+  });
+
+  if (isFlatLay) {
+    const activeColor = isDeadLevel ? '#FFD60A' : 'rgba(255,255,255,0.88)';
+    return (
+      <View pointerEvents="none" style={[styles.levelAnchor, { top: centerTop }]}>
+        <View style={styles.flatCrosshairWrap}>
+          <View style={[styles.flatCrossH, { backgroundColor: isDeadLevel ? '#FFD60A' : 'rgba(255,255,255,0.55)' }]} />
+          <View style={[styles.flatCrossV, { backgroundColor: isDeadLevel ? '#FFD60A' : 'rgba(255,255,255,0.55)' }]} />
+        </View>
+        <Animated.View
+          style={[
+            styles.flatCrosshairWrap,
+            { transform: [{ translateX: flatXAnim }, { translateY: flatYAnim }] },
+          ]}
+        >
+          <View style={[styles.flatCrossH, { backgroundColor: activeColor }]} />
+          <View style={[styles.flatCrossV, { backgroundColor: activeColor }]} />
+        </Animated.View>
+      </View>
+    );
+  }
+
+  if (!horizonVisible) return null;
+
+  const barColor = isDeadLevel ? '#FFD60A' : 'rgba(255,255,255,0.85)';
+  return (
+    <View pointerEvents="none" style={[styles.levelAnchor, { top: centerTop }]}>
+      <View style={styles.horizonRow}>
+        <View style={[styles.horizonSideTick, { backgroundColor: isDeadLevel ? '#FFD60A' : 'rgba(255,255,255,0.5)' }]} />
+        <Animated.View
+          style={[
+            styles.horizonCenterBar,
+            { backgroundColor: barColor, transform: [{ rotate: rotateStr }] },
+          ]}
+        />
+        <View style={[styles.horizonSideTick, { backgroundColor: isDeadLevel ? '#FFD60A' : 'rgba(255,255,255,0.5)' }]} />
+      </View>
+    </View>
+  );
+});
+
+const CompositionOverlay = memo(function CompositionOverlay({
+  frameTop,
+  frameLeft,
+  frameWidth,
+  frameHeight,
+  gridType,
+  spiralFlip,
+  ghostUri,
+  ghostOpacity,
+}) {
+  const sx = spiralFlip === 1 || spiralFlip === 3 ? -1 : 1;
+  const sy = spiralFlip === 2 || spiralFlip === 3 ? -1 : 1;
+
+  return (
+    <Animated.View
+      pointerEvents="none"
+      style={[
+        styles.gridFrame,
+        { top: frameTop, left: frameLeft, width: frameWidth, height: frameHeight },
+      ]}
+    >
+      {Boolean(ghostUri) && (
+        <Image
+          source={{ uri: ghostUri }}
+          style={[StyleSheet.absoluteFill, { opacity: ghostOpacity }]}
+          resizeMode="cover"
+        />
+      )}
+
+      {gridType === 'thirds' && (
+        <>
+          <View style={[styles.gridLineV, { left: '33.333%' }]} />
+          <View style={[styles.gridLineV, { left: '66.666%' }]} />
+          <View style={[styles.gridLineH, { top: '33.333%' }]} />
+          <View style={[styles.gridLineH, { top: '66.666%' }]} />
+        </>
+      )}
+
+      {gridType === 'spiral' && (
+        <View style={[StyleSheet.absoluteFill, { transform: [{ scaleX: sx }, { scaleY: sy }] }]}>
+          <Svg width="100%" height="100%" viewBox="0 0 100 161.803" preserveAspectRatio="none">
+            <Line x1="0" y1="100" x2="100" y2="100" stroke="rgba(255,255,255,0.22)" strokeWidth="0.45" />
+            <Line x1="38.197" y1="100" x2="38.197" y2="161.803" stroke="rgba(255,255,255,0.22)" strokeWidth="0.45" />
+            <Line x1="0" y1="123.607" x2="38.197" y2="123.607" stroke="rgba(255,255,255,0.22)" strokeWidth="0.45" />
+            <Line x1="23.607" y1="100" x2="23.607" y2="123.607" stroke="rgba(255,255,255,0.22)" strokeWidth="0.45" />
+            <Path d={GOLDEN_SPIRAL_PATH} fill="none" stroke="rgba(255,255,255,0.62)" strokeWidth="0.8" />
+          </Svg>
+        </View>
+      )}
+
+      {gridType === 'center' && (
+        <Svg width="100%" height="100%" viewBox="0 0 100 100" preserveAspectRatio="none">
+          <Line x1="50" y1="0" x2="50" y2="100" stroke="rgba(255,255,255,0.45)" strokeWidth="0.4" />
+          <Line x1="0" y1="50" x2="100" y2="50" stroke="rgba(255,255,255,0.45)" strokeWidth="0.4" />
+          <Rect x="19.1" y="19.1" width="61.8" height="61.8" fill="none" stroke="rgba(255,255,255,0.28)" strokeWidth="0.38" />
+        </Svg>
+      )}
+
+      {gridType === 'diags' && (
+        <Svg width="100%" height="100%" viewBox="0 0 100 100" preserveAspectRatio="none">
+          <Line x1="0" y1="0" x2="100" y2="100" stroke="rgba(255,255,255,0.48)" strokeWidth="0.45" />
+          <Line x1="100" y1="0" x2="0" y2="100" stroke="rgba(255,255,255,0.48)" strokeWidth="0.45" />
+          <Line x1="0" y1="100" x2="100" y2="38.2" stroke="rgba(255,255,255,0.22)" strokeWidth="0.35" />
+          <Line x1="100" y1="100" x2="0" y2="38.2" stroke="rgba(255,255,255,0.22)" strokeWidth="0.35" />
+        </Svg>
+      )}
+    </Animated.View>
+  );
+});
+
+const FocusExposureReticle = memo(function FocusExposureReticle({
+  point,
+  evAnim,
+  hasEvOffset,
+  showSliderLine,
+  scaleAnim,
+  opacityAnim,
+}) {
+  if (!point) return null;
+
+  const BOX_SIZE = 74;
+  const sunOnLeft = point.x > SCREEN_W - 88;
+  const sunTranslateY = evAnim.interpolate({
+    inputRange: [-2, 2],
+    outputRange: [44, -44],
+    extrapolate: 'clamp',
+  });
+
+  return (
+    <Animated.View
+      pointerEvents="none"
+      style={[
+        styles.focusReticleRoot,
+        {
+          left: point.x - BOX_SIZE / 2,
+          top: point.y - BOX_SIZE / 2,
+          opacity: opacityAnim,
+          transform: [{ scale: scaleAnim }],
+        },
+      ]}
+    >
+      <View style={styles.focusSquare}>
+        <View style={styles.focusTickTop} />
+        <View style={styles.focusTickBottom} />
+        <View style={styles.focusTickLeft} />
+        <View style={styles.focusTickRight} />
+      </View>
+
+      <View style={[styles.sunSliderTrack, sunOnLeft ? { left: -28 } : { right: -28 }]}>
+        {(showSliderLine || hasEvOffset) && (
+          <>
+            <Animated.View style={[styles.sunLineSegment, { top: -75, transform: [{ translateY: sunTranslateY }] }]} />
+            <Animated.View style={[styles.sunLineSegment, { top: 75, transform: [{ translateY: sunTranslateY }] }]} />
+          </>
+        )}
+        <Animated.View style={{ transform: [{ translateY: sunTranslateY }] }}>
+          <Ionicons name="sunny" size={19} color="#FFD60A" />
+        </Animated.View>
+      </View>
+    </Animated.View>
+  );
+});
+
+const GlassTickSlider = memo(function GlassTickSlider({
+  count,
+  currentIndex,
+  defaultIndex = -1,
+  majorEvery = 5,
+  tickSpacing = 11,
+  onChangeIndex,
+}) {
+  const indexRef = useRef(currentIndex);
+  const startIdxRef = useRef(currentIndex);
+  const countRef = useRef(count);
+  const defaultRef = useRef(defaultIndex);
+  const spacingRef = useRef(tickSpacing);
+  const onChangeRef = useRef(onChangeIndex);
+
+  useEffect(() => {
+    indexRef.current = currentIndex;
+    countRef.current = count;
+    defaultRef.current = defaultIndex;
+    spacingRef.current = tickSpacing;
+    onChangeRef.current = onChangeIndex;
+  }, [currentIndex, count, defaultIndex, tickSpacing, onChangeIndex]);
+
+  const responder = useRef(
+    PanResponder.create({
+      onStartShouldSetPanResponder: () => true,
+      onMoveShouldSetPanResponder: () => true,
+      onPanResponderGrant: () => {
+        startIdxRef.current = indexRef.current;
+      },
+      onPanResponderMove: (_, g) => {
+        const delta = Math.round(-g.dx / spacingRef.current);
+        const next = Math.max(0, Math.min(countRef.current - 1, startIdxRef.current + delta));
+        if (next !== indexRef.current) {
+          indexRef.current = next;
+          if (next === defaultRef.current) {
+            Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium);
+          } else {
+            Haptics.selectionAsync();
+          }
+          onChangeRef.current(next);
+        }
+      },
+    })
+  ).current;
+
+  const translateX = -(currentIndex * tickSpacing);
+
+  return (
+    <View style={styles.tickSliderContainer} {...responder.panHandlers}>
+      <View style={styles.tickSliderNeedle} pointerEvents="none" />
+      <View style={styles.tickSliderViewport} pointerEvents="none">
+        <View style={[styles.tickSliderTrack, { transform: [{ translateX }] }]}>
+          {Array.from({ length: count }).map((_, i) => {
+            const isMajor = i % majorEvery === 0;
+            const isDefault = i === defaultIndex;
+            const isActive = i === currentIndex;
+            return (
+              <View key={i} style={[styles.tickSliderSlot, { width: tickSpacing }]}>
+                <View
+                  style={[
+                    styles.tickSliderBar,
+                    isMajor && styles.tickSliderBarMajor,
+                    isActive && styles.tickSliderBarActive,
+                  ]}
+                />
+                {isDefault && <View style={styles.tickSliderDefaultDot} />}
+              </View>
+            );
+          })}
+        </View>
+      </View>
+    </View>
+  );
+});
+
+const MenuDrawer = memo(function MenuDrawer({
+  visible,
+  anim,
+  captureMode,
+  aspectKey,
+  resolutionKey,
+  videoRes,
+  videoFps,
+  flashMode,
+  timerSec,
+  evValue,
+  gridType,
+  levelEnabled,
+  lowLightBoost,
+  supportsLowLight,
+  hasGhost,
+  onToggleLevel,
+  onToggleLowLight,
+  onOpenSheet,
+}) {
+  const translateY = anim.interpolate({ inputRange: [0, 1], outputRange: [80, 0] });
+  const scale = anim.interpolate({ inputRange: [0, 1], outputRange: [0.95, 1] });
+
+  const isVideo = captureMode === 'video';
+  const flashActive = flashMode !== 'off';
+  const evActive = Math.abs(evValue) >= 0.05;
+  const timerActive = timerSec > 0;
+  const gridLabel = GRID_OPTIONS.find((g) => g.key === gridType)?.label || '3×3';
+  const videoResBadge = videoRes === '2160p' ? '4K' : 'HD';
+  const isCustomVideo = videoRes === '2160p' || videoFps === 120;
+
+  return (
+    <Animated.View
+      pointerEvents={visible ? 'auto' : 'none'}
+      style={[styles.drawerWrap, { opacity: anim, transform: [{ translateY }, { scale }] }]}
+    >
+      <BlurView intensity={58} tint="dark" style={styles.gridDrawerGlass}>
+        <View style={styles.drawerHandle} />
+
+        {isVideo ? (
+          <>
+            <View style={styles.gridRow}>
+              <TouchableOpacity style={styles.gridItem} onPress={() => onOpenSheet('flash')}>
+                <View style={[styles.menuIconCircle, flashActive && styles.menuIconCircleActive]}>
+                  <Ionicons
+                    name={flashMode === 'off' ? 'flash-off-outline' : 'flash'}
+                    size={21}
+                    color={flashActive ? '#FFD60A' : 'rgba(255,255,255,0.92)'}
+                  />
+                </View>
+                <Text style={[styles.menuLabel, flashActive && styles.menuLabelActive]}>
+                  {flashMode === 'on' ? 'TORCH ON' : 'FLASH'}
+                </Text>
+              </TouchableOpacity>
+
+              <TouchableOpacity style={styles.gridItem} onPress={() => onOpenSheet('exposure')}>
+                <View style={[styles.menuIconCircle, evActive && styles.menuIconCircleActive]}>
+                  <Text style={[styles.plusMinusIcon, evActive && { color: '#FFD60A' }]}>±</Text>
+                </View>
+                <Text style={[styles.menuLabel, evActive && styles.menuLabelActive]}>
+                  {evActive ? `${formatEv(evValue)} EV` : 'EXPOSURE'}
+                </Text>
+              </TouchableOpacity>
+
+              <TouchableOpacity style={styles.gridItem} onPress={() => onOpenSheet('resolution')}>
+                <View style={[styles.menuIconCircle, isCustomVideo && styles.menuIconCircleActive]}>
+                  <Text style={[styles.heifTop, isCustomVideo && { color: '#FFD60A' }]}>
+                    {videoResBadge}
+                  </Text>
+                  <Text style={[styles.heifSub, isCustomVideo && { color: '#FFD60A' }]}>
+                    {videoFps}
+                  </Text>
+                </View>
+                <Text style={[styles.menuLabel, isCustomVideo && styles.menuLabelActive]}>
+                  QUALITY
+                </Text>
+              </TouchableOpacity>
+            </View>
+
+            <View style={styles.gridRow}>
+              <TouchableOpacity style={styles.gridItem} onPress={() => onOpenSheet('compGrid')}>
+                <View style={[styles.menuIconCircle, gridType !== 'off' && styles.menuIconCircleActive]}>
+                  <Ionicons
+                    name="grid-outline"
+                    size={20}
+                    color={gridType !== 'off' ? '#FFD60A' : 'rgba(255,255,255,0.92)'}
+                  />
+                </View>
+                <Text style={[styles.menuLabel, gridType !== 'off' && styles.menuLabelActive]}>
+                  {`GRID ${gridLabel}`}
+                </Text>
+              </TouchableOpacity>
+
+              <TouchableOpacity style={styles.gridItem} onPress={onToggleLevel}>
+                <View style={[styles.menuIconCircle, levelEnabled && styles.menuIconCircleActive]}>
+                  <Ionicons
+                    name="remove-outline"
+                    size={24}
+                    color={levelEnabled ? '#FFD60A' : 'rgba(255,255,255,0.92)'}
+                  />
+                </View>
+                <Text style={[styles.menuLabel, levelEnabled && styles.menuLabelActive]}>
+                  {levelEnabled ? 'LEVEL ON' : 'LEVEL OFF'}
+                </Text>
+              </TouchableOpacity>
+
+              <TouchableOpacity style={styles.gridItem} onPress={() => onOpenSheet('ghost')}>
+                <View style={[styles.menuIconCircle, hasGhost && styles.menuIconCircleActive]}>
+                  <Ionicons
+                    name="layers-outline"
+                    size={21}
+                    color={hasGhost ? '#FFD60A' : 'rgba(255,255,255,0.92)'}
+                  />
+                </View>
+                <Text style={[styles.menuLabel, hasGhost && styles.menuLabelActive]}>
+                  {hasGhost ? 'GHOST ON' : 'GHOST'}
+                </Text>
+              </TouchableOpacity>
+            </View>
+          </>
+        ) : (
+          <>
+            <View style={styles.gridRow}>
+              <TouchableOpacity style={styles.gridItem} onPress={() => onOpenSheet('flash')}>
+                <View style={[styles.menuIconCircle, flashActive && styles.menuIconCircleActive]}>
+                  <Ionicons
+                    name={flashMode === 'off' ? 'flash-off-outline' : 'flash'}
+                    size={21}
+                    color={flashActive ? '#FFD60A' : 'rgba(255,255,255,0.92)'}
+                  />
+                  {flashMode === 'auto' && <Text style={styles.miniBadgeA}>A</Text>}
+                </View>
+                <Text style={[styles.menuLabel, flashActive && styles.menuLabelActive]}>
+                  {flashMode === 'off' ? 'FLASH' : `FLASH ${flashMode.toUpperCase()}`}
+                </Text>
+              </TouchableOpacity>
+
+              <TouchableOpacity style={styles.gridItem} onPress={() => onOpenSheet('timer')}>
+                <View style={[styles.menuIconCircle, timerActive && styles.menuIconCircleActive]}>
+                  <Ionicons
+                    name="timer-outline"
+                    size={22}
+                    color={timerActive ? '#FFD60A' : 'rgba(255,255,255,0.92)'}
+                  />
+                </View>
+                <Text style={[styles.menuLabel, timerActive && styles.menuLabelActive]}>
+                  {timerActive ? `TIMER ${timerSec}S` : 'TIMER'}
+                </Text>
+              </TouchableOpacity>
+
+              <TouchableOpacity style={styles.gridItem} onPress={() => onOpenSheet('aspect')}>
+                <View style={styles.menuIconCircle}>
+                  <AspectBracketIcon label={aspectKey} active />
+                </View>
+                <Text style={styles.menuLabel}>ASPECT</Text>
+              </TouchableOpacity>
+            </View>
+
+            <View style={styles.gridRow}>
+              <TouchableOpacity style={styles.gridItem} onPress={() => onOpenSheet('exposure')}>
+                <View style={[styles.menuIconCircle, evActive && styles.menuIconCircleActive]}>
+                  <Text style={[styles.plusMinusIcon, evActive && { color: '#FFD60A' }]}>±</Text>
+                </View>
+                <Text style={[styles.menuLabel, evActive && styles.menuLabelActive]}>
+                  {evActive ? `${formatEv(evValue)} EV` : 'EXPOSURE'}
+                </Text>
+              </TouchableOpacity>
+
+              <TouchableOpacity
+                style={styles.gridItem}
+                onPress={onToggleLowLight}
+                disabled={!supportsLowLight}
+              >
+                <View
+                  style={[
+                    styles.menuIconCircle,
+                    lowLightBoost && styles.menuIconCircleActive,
+                    !supportsLowLight && { opacity: 0.4 },
+                  ]}
+                >
+                  <Ionicons
+                    name={lowLightBoost ? 'moon' : 'moon-outline'}
+                    size={20}
+                    color={lowLightBoost ? '#FFD60A' : 'rgba(255,255,255,0.92)'}
+                  />
+                </View>
+                <Text style={[styles.menuLabel, lowLightBoost && styles.menuLabelActive]}>
+                  {lowLightBoost ? 'NIGHT ON' : 'NIGHT BOOST'}
+                </Text>
+              </TouchableOpacity>
+
+              <TouchableOpacity style={styles.gridItem} onPress={() => onOpenSheet('compGrid')}>
+                <View style={[styles.menuIconCircle, gridType !== 'off' && styles.menuIconCircleActive]}>
+                  <Ionicons
+                    name="grid-outline"
+                    size={20}
+                    color={gridType !== 'off' ? '#FFD60A' : 'rgba(255,255,255,0.92)'}
+                  />
+                </View>
+                <Text style={[styles.menuLabel, gridType !== 'off' && styles.menuLabelActive]}>
+                  {`GRID ${gridLabel}`}
+                </Text>
+              </TouchableOpacity>
+            </View>
+
+            <View style={styles.gridRow}>
+              <TouchableOpacity style={styles.gridItem} onPress={onToggleLevel}>
+                <View style={[styles.menuIconCircle, levelEnabled && styles.menuIconCircleActive]}>
+                  <Ionicons
+                    name="remove-outline"
+                    size={24}
+                    color={levelEnabled ? '#FFD60A' : 'rgba(255,255,255,0.92)'}
+                  />
+                </View>
+                <Text style={[styles.menuLabel, levelEnabled && styles.menuLabelActive]}>
+                  {levelEnabled ? 'LEVEL ON' : 'LEVEL OFF'}
+                </Text>
+              </TouchableOpacity>
+
+              <TouchableOpacity style={styles.gridItem} onPress={() => onOpenSheet('ghost')}>
+                <View style={[styles.menuIconCircle, hasGhost && styles.menuIconCircleActive]}>
+                  <Ionicons
+                    name="layers-outline"
+                    size={21}
+                    color={hasGhost ? '#FFD60A' : 'rgba(255,255,255,0.92)'}
+                  />
+                </View>
+                <Text style={[styles.menuLabel, hasGhost && styles.menuLabelActive]}>
+                  {hasGhost ? 'GHOST ON' : 'GHOST'}
+                </Text>
+              </TouchableOpacity>
+
+              <TouchableOpacity style={styles.gridItem} onPress={() => onOpenSheet('resolution')}>
+                <View style={[styles.menuIconCircle, resolutionKey === '48' && styles.menuIconCircleActive]}>
+                  <Text style={[styles.heifTop, resolutionKey === '48' && { color: '#FFD60A' }]}>
+                    HEIF
+                  </Text>
+                  <Text style={[styles.heifSub, resolutionKey === '48' && { color: '#FFD60A' }]}>
+                    {resolutionKey}
+                  </Text>
+                </View>
+                <Text style={[styles.menuLabel, resolutionKey === '48' && styles.menuLabelActive]}>
+                  RESOLUTION
+                </Text>
+              </TouchableOpacity>
+            </View>
+          </>
+        )}
+      </BlurView>
+    </Animated.View>
+  );
+});
 
 export default function App() {
+  const { hasPermission: hasCamPerm, requestPermission: requestCamPerm } = useCameraPermission();
+  const { hasPermission: hasMicPerm, requestPermission: requestMicPerm } = useMicrophonePermission();
+  const [mediaPerm, requestMediaPerm] = MediaLibrary.usePermissions({ writeOnly: true });
+
+  const cameraRef = useRef(null);
+
+  const [cameraReady, setCameraReady] = useState(false);
+  const [facing, setFacing] = useState('back');
+  const [captureMode, setCaptureMode] = useState('photo');
+  const captureModeRef = useRef('photo');
+
+  // Photo Aspect & Resolution
+  const [aspectKey, setAspectKey] = useState('4:3');
+  const aspectKeyRef = useRef('4:3');
+  const [resolutionKey, setResolutionKey] = useState('24');
+
+  // Video Resolution & FPS (default: 1080p @ 60fps)
+  const [videoRes, setVideoRes] = useState('1080p');
+  const [videoFps, setVideoFps] = useState(60);
+
+  // Unified Multi-Cam Hardware Device & Format (seamless 0.5x..8x + real 30/60/120 FPS + 24/48MP)
+  const device = useCameraDevice(facing, {
+    physicalDevices: ['ultra-wide-angle-camera', 'wide-angle-camera', 'telephoto-camera'],
+  });
+
+  const videoResCfg = VIDEO_RES_OPTIONS.find((r) => r.key === videoRes) || VIDEO_RES_OPTIONS[0];
+
+  const format = useCameraFormat(device, [
+    { photoResolution: resolutionKey === '48' ? 'max' : { width: 4032, height: 3024 } },
+    { videoResolution: videoResCfg.dims },
+    { fps: videoFps },
+    { videoStabilizationMode: 'cinematic-extended' },
+  ]);
+
+  const effectiveFps = useMemo(() => {
+    if (!format) return undefined;
+    return Math.max(format.minFps, Math.min(format.maxFps, videoFps));
+  }, [format, videoFps]);
+
+  const ultraWideAvailable = Boolean(device && facing === 'back' && device.neutralZoom > 1.05);
+  const minZoomFactorRef = useRef(1.0);
+  useEffect(() => {
+    minZoomFactorRef.current = ultraWideAvailable ? 0.5 : 1.0;
+  }, [ultraWideAvailable]);
+
+  // Composition Grids, Always-On Level, Ghost Reference Overlay, Low-Light Boost
+  const [gridType, setGridType] = useState('thirds');
+  const [spiralFlip, setSpiralFlip] = useState(0);
+  const [lowLightBoost, setLowLightBoost] = useState(false);
+
+  const [levelEnabled, setLevelEnabled] = useState(true);
+  const levelEnabledRef = useRef(true);
+  const [isFlatLay, setIsFlatLay] = useState(false);
+  const isFlatLayRef = useRef(false);
+  const [isDeadLevel, setIsDeadLevel] = useState(false);
+  const isDeadLevelRef = useRef(false);
+  const [horizonVisible, setHorizonVisible] = useState(true);
+  const horizonVisibleRef = useRef(true);
+  const levelRollAnim = useRef(new Animated.Value(0)).current;
+  const flatXAnim = useRef(new Animated.Value(0)).current;
+  const flatYAnim = useRef(new Animated.Value(0)).current;
+
+  const [ghostUri, setGhostUri] = useState(null);
+  const [ghostOpacityIdx, setGhostOpacityIdx] = useState(GHOST_DEFAULT_IDX);
+
+  // Camera features (real hardware Flash, Torch, Exposure Bias, Timer)
+  const [flashMode, setFlashMode] = useState('off');
+  const [evIndex, setEvIndex] = useState(EV_DEFAULT_IDX);
+  const evIndexRef = useRef(EV_DEFAULT_IDX);
+  const sunEvAnim = useRef(new Animated.Value(0)).current;
+  const sunEvValRef = useRef(0);
+
+  const [timerSec, setTimerSec] = useState(0);
+  const [countdownLeft, setCountdownLeft] = useState(0);
+  const countdownTimerRef = useRef(null);
+
+  // Tap-to-Focus + Sun Slider + AE/AF Lock
+  const [focusPoint, setFocusPoint] = useState(null);
+  const focusPointRef = useRef(null);
+  const [aeAfLocked, setAeAfLocked] = useState(false);
+  const aeAfLockedRef = useRef(false);
+  const [sunDragging, setSunDragging] = useState(false);
+  const focusScaleAnim = useRef(new Animated.Value(1)).current;
+  const focusOpacityAnim = useRef(new Animated.Value(0)).current;
+  const focusDimTimerRef = useRef(null);
+  const focusHideTimerRef = useRef(null);
+
+  // Video recording state
+  const [isRecording, setIsRecording] = useState(false);
+  const isRecordingRef = useRef(false);
+  const [recordingSec, setRecordingSec] = useState(0);
+  const recordIntervalRef = useRef(null);
+
+  // Zoom + sliding preset bubble
+  const [zoomFactor, setZoomFactor] = useState(1.0);
+  const zoomFactorRef = useRef(1.0);
+  const [presetIndex, setPresetIndex] = useState(1);
+  const presetIndexRef = useRef(1);
+  const isPresetAnimatingRef = useRef(false);
+  const presetSlideX = useRef(new Animated.Value(48)).current;
+
+  const [dialOpen, setDialOpen] = useState(false);
+  const dialTimerRef = useRef(null);
+  const zoomRafRef = useRef(null);
+  const lastHapticTickRef = useRef(10);
+  const lastDetentHitRef = useRef(1);
+
+  // Menus
+  const [drawerMode, setDrawerMode] = useState('none');
+  const drawerModeRef = useRef('none');
+  const [lastSubSheet, setLastSubSheet] = useState('aspect');
+
+  // AI framing state
+  const [isScanning, setIsScanning] = useState(false);
+  const [hasSuggestion, setHasSuggestion] = useState(false);
+  const hasSuggestionRef = useRef(false);
+  const [boxVisible, setBoxVisible] = useState(true);
+  const boxVisibleRef = useRef(true);
+  const [boxDims, setBoxDims] = useState({ w: 180, h: 240 });
+  const boxDimsRef = useRef({ w: 180, h: 240 });
+  const [alignState, setAlignState] = useState('off');
+  const alignStateRef = useRef('off');
+  const [lastMediaUri, setLastMediaUri] = useState(null);
+  const [lastMediaIsVideo, setLastMediaIsVideo] = useState(false);
+  const [tiltDeg, setTiltDeg] = useState(0);
+
+  const [coach, setCoach] = useState({
+    subject: '',
+    direction: 'hold',
+    tip: '',
+    recommended_zoom: '1x',
+  });
+
+  // 3D anchor refs
+  const currentRotMatRef = useRef(null);
+  const worldCenterRef = useRef(null);
+  const baseBoxSizeRef = useRef({ w: 0, h: 0 });
+  const baseScanZoomRef = useRef(1.0);
+  const smoothPosRef = useRef({ x: 0, y: 0, ready: false });
+
+  // Native animations
+  const dialAnim = useRef(new Animated.Value(0)).current;
+  const menuDrawerAnim = useRef(new Animated.Value(0)).current;
+  const subSheetAnim = useRef(new Animated.Value(0)).current;
+  const controlsFadeAnim = useRef(new Animated.Value(1)).current;
+  const shutterScaleAnim = useRef(new Animated.Value(1)).current;
+  const flashOpacityAnim = useRef(new Animated.Value(0)).current;
+  const thumbScaleAnim = useRef(new Animated.Value(1)).current;
+  const flipRotAnim = useRef(new Animated.Value(0)).current;
+  const flipCountRef = useRef(0);
+  const countdownScale = useRef(new Animated.Value(1)).current;
+
+  const videoModeMorph = useRef(new Animated.Value(0)).current;
+  const recordMorph = useRef(new Animated.Value(0)).current;
+
+  const pillCapsuleX = useRef(new Animated.Value(NAV_ITEM_W)).current;
+  const capsuleScale = useRef(new Animated.Value(1)).current;
+  const [navHoverMode, setNavHoverMode] = useState('photo');
+  const navHoverModeRef = useRef('photo');
+
+  const boxPosX = useRef(new Animated.Value(0)).current;
+  const boxPosY = useRef(new Animated.Value(0)).current;
+  const boxAppearAnim = useRef(new Animated.Value(0)).current;
+  const tipFadeAnim = useRef(new Animated.Value(0)).current;
+
+  const evValue = EV_STEPS[evIndex];
+  const ghostOpacity = GHOST_OPACITY_STEPS[ghostOpacityIdx];
+
+  // Map display zoom (0.5x..8x) directly to VisionCamera's unified multi-cam hardware zoom
+  const visionZoom = useMemo(() => {
+    if (!device) return 1;
+    const neutral = device.neutralZoom || 1;
+    return Math.max(device.minZoom, Math.min(device.maxZoom, zoomFactor * neutral));
+  }, [device, zoomFactor]);
+
+  // Clamp EV to device hardware exposure limits
+  const hardwareExposure = useMemo(() => {
+    if (!device) return 0;
+    return Math.max(device.minExposure, Math.min(device.maxExposure, evValue));
+  }, [device, evValue]);
+
+  const applyEvIndex = (idx) => {
+    const val = EV_STEPS[idx];
+    evIndexRef.current = idx;
+    sunEvValRef.current = val;
+    sunEvAnim.setValue(val);
+    setEvIndex(idx);
+  };
+
+  useEffect(() => {
+    drawerModeRef.current = drawerMode;
+  }, [drawerMode]);
+
+  useEffect(() => {
+    levelEnabledRef.current = levelEnabled;
+  }, [levelEnabled]);
+
+  useEffect(() => {
+    hasSuggestionRef.current = hasSuggestion;
+  }, [hasSuggestion]);
+
+  useEffect(() => {
+    return () => {
+      if (countdownTimerRef.current) clearInterval(countdownTimerRef.current);
+      if (recordIntervalRef.current) clearInterval(recordIntervalRef.current);
+      if (dialTimerRef.current) clearTimeout(dialTimerRef.current);
+      if (zoomRafRef.current) cancelAnimationFrame(zoomRafRef.current);
+      if (focusDimTimerRef.current) clearTimeout(focusDimTimerRef.current);
+      if (focusHideTimerRef.current) clearTimeout(focusHideTimerRef.current);
+    };
+  }, []);
+
+  const handlePickGhostImage = async () => {
+    Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
+    try {
+      const result = await ImagePicker.launchImageLibraryAsync({
+        mediaTypes: ['images'],
+        quality: 0.8,
+      });
+      if (!result.canceled && result.assets?.[0]?.uri) {
+        setGhostUri(result.assets[0].uri);
+      }
+    } catch (err) {
+      console.warn('Ghost picker error:', err.message);
+    }
+  };
+
+  const toggleVideoRes = () => {
+    if (isRecordingRef.current) return;
+    Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
+    setVideoRes((prev) => (prev === '1080p' ? '2160p' : '1080p'));
+  };
+
+  const cycleVideoFps = () => {
+    if (isRecordingRef.current) return;
+    Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
+    setVideoFps((prev) => {
+      const idx = VIDEO_FPS_OPTIONS.indexOf(prev);
+      return VIDEO_FPS_OPTIONS[(idx + 1) % VIDEO_FPS_OPTIONS.length];
+    });
+  };
+
+  // --- Real Hardware Tap-to-Focus (x, y) + Sun Exposure Slider + AE/AF Lock ---
+  const clearFocusTimers = () => {
+    if (focusDimTimerRef.current) clearTimeout(focusDimTimerRef.current);
+    if (focusHideTimerRef.current) clearTimeout(focusHideTimerRef.current);
+  };
+
+  const scheduleFocusAutoFade = () => {
+    clearFocusTimers();
+    if (aeAfLockedRef.current) return;
+    focusDimTimerRef.current = setTimeout(() => {
+      Animated.timing(focusOpacityAnim, {
+        toValue: 0.45,
+        duration: 280,
+        useNativeDriver: true,
+      }).start();
+    }, 1800);
+
+    focusHideTimerRef.current = setTimeout(() => {
+      Animated.timing(focusOpacityAnim, {
+        toValue: 0,
+        duration: 320,
+        useNativeDriver: true,
+      }).start(({ finished }) => {
+        if (finished && !aeAfLockedRef.current) {
+          focusPointRef.current = null;
+          setFocusPoint(null);
+        }
+      });
+    }, 3600);
+  };
+
+  const triggerFocusAt = (x, y, lockMode = false) => {
+    clearFocusTimers();
+    applyEvIndex(EV_DEFAULT_IDX);
+
+    const clampedX = Math.max(46, Math.min(SCREEN_W - 46, x));
+    const clampedY = Math.max(120, Math.min(SCREEN_H - 270, y));
+
+    const pt = { x: clampedX, y: clampedY };
+    focusPointRef.current = pt;
+    setFocusPoint(pt);
+
+    aeAfLockedRef.current = lockMode;
+    setAeAfLocked(lockMode);
+
+    // Real AVFoundation hardware point-of-interest focus
+    if (device?.supportsFocus && cameraRef.current) {
+      cameraRef.current.focus({ x: clampedX, y: clampedY }).catch(() => {});
+    }
+
+    if (lockMode) {
+      Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium);
+      focusOpacityAnim.setValue(1);
+      Animated.sequence([
+        Animated.timing(focusScaleAnim, { toValue: 1.28, duration: 95, useNativeDriver: true }),
+        Animated.timing(focusScaleAnim, { toValue: 0.96, duration: 95, useNativeDriver: true }),
+        Animated.timing(focusScaleAnim, { toValue: 1.16, duration: 95, useNativeDriver: true }),
+        Animated.spring(focusScaleAnim, { toValue: 1, tension: 200, friction: 15, useNativeDriver: true }),
+      ]).start();
+    } else {
+      Haptics.selectionAsync();
+      focusOpacityAnim.setValue(1);
+      focusScaleAnim.setValue(1.36);
+      Animated.spring(focusScaleAnim, {
+        toValue: 1,
+        tension: 210,
+        friction: 16,
+        useNativeDriver: true,
+      }).start();
+      scheduleFocusAutoFade();
+    }
+  };
+
+  const vfTouchRef = useRef({
+    x: 0,
+    y: 0,
+    startEvVal: 0,
+    dragOriginDy: 0,
+    didDragSun: false,
+    didLongPress: false,
+    longPressTimer: null,
+  });
+
+  const viewfinderFocusResponder = useRef(
+    PanResponder.create({
+      onStartShouldSetPanResponder: (evt) =>
+        evt.nativeEvent.touches.length === 1 && drawerModeRef.current === 'none',
+      onMoveShouldSetPanResponder: (evt, g) =>
+        evt.nativeEvent.touches.length === 1 &&
+        drawerModeRef.current === 'none' &&
+        Math.abs(g.dy) > 6 &&
+        Math.abs(g.dy) > Math.abs(g.dx),
+      onPanResponderGrant: (evt) => {
+        const { pageX, pageY } = evt.nativeEvent;
+        const st = vfTouchRef.current;
+        if (st.longPressTimer) clearTimeout(st.longPressTimer);
+        st.x = pageX;
+        st.y = pageY;
+        st.startEvVal = sunEvValRef.current;
+        st.dragOriginDy = 0;
+        st.didDragSun = false;
+        st.didLongPress = false;
+
+        st.longPressTimer = setTimeout(() => {
+          st.didLongPress = true;
+          triggerFocusAt(st.x, st.y, true);
+        }, 520);
+      },
+      onPanResponderMove: (evt, g) => {
+        const st = vfTouchRef.current;
+        if (evt.nativeEvent.touches.length > 1) {
+          if (st.longPressTimer) clearTimeout(st.longPressTimer);
+          return;
+        }
+        if (Math.hypot(g.dx, g.dy) > 10 && st.longPressTimer) {
+          clearTimeout(st.longPressTimer);
+          st.longPressTimer = null;
+        }
+
+        if (
+          focusPointRef.current &&
+          Math.abs(g.dy) > 8 &&
+          Math.abs(g.dy) > Math.abs(g.dx)
+        ) {
+          if (!st.didDragSun) {
+            st.didDragSun = true;
+            st.dragOriginDy = g.dy;
+            setSunDragging(true);
+            clearFocusTimers();
+            focusOpacityAnim.setValue(1);
+          }
+
+          const nextEv = Math.max(
+            -2.0,
+            Math.min(2.0, st.startEvVal - (g.dy - st.dragOriginDy) / 185)
+          );
+          sunEvValRef.current = nextEv;
+          sunEvAnim.setValue(nextEv);
+
+          const nextIdx = Math.max(
+            0,
+            Math.min(EV_STEPS.length - 1, Math.round((nextEv + 2.0) * 10))
+          );
+          if (nextIdx !== evIndexRef.current) {
+            evIndexRef.current = nextIdx;
+            setEvIndex(nextIdx);
+            if (nextIdx === EV_DEFAULT_IDX) {
+              Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium);
+            } else {
+              Haptics.selectionAsync();
+            }
+          }
+        }
+      },
+      onPanResponderRelease: (_, g) => {
+        const st = vfTouchRef.current;
+        if (st.longPressTimer) {
+          clearTimeout(st.longPressTimer);
+          st.longPressTimer = null;
+        }
+        if (st.didDragSun) {
+          setSunDragging(false);
+          scheduleFocusAutoFade();
+        } else if (!st.didLongPress && Math.hypot(g.dx, g.dy) < 12) {
+          triggerFocusAt(st.x, st.y, false);
+        }
+      },
+      onPanResponderTerminate: () => {
+        const st = vfTouchRef.current;
+        if (st.longPressTimer) {
+          clearTimeout(st.longPressTimer);
+          st.longPressTimer = null;
+        }
+        setSunDragging(false);
+      },
+    })
+  ).current;
+
+  // --- Centered Liquid Glass Navbar (VIDEO | PHOTO) ---
+  const switchCaptureMode = (nextMode) => {
+    if (isRecordingRef.current || countdownLeft > 0) return;
+    const isVid = nextMode === 'video';
+    navHoverModeRef.current = nextMode;
+    setNavHoverMode(nextMode);
+
+    Animated.spring(pillCapsuleX, {
+      toValue: isVid ? 0 : NAV_ITEM_W,
+      tension: 220,
+      friction: 22,
+      useNativeDriver: true,
+    }).start();
+
+    if (nextMode === captureModeRef.current) return;
+
+    Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
+    captureModeRef.current = nextMode;
+    setCaptureMode(nextMode);
+    setDrawerMode('none');
+
+    if (isVid && !hasMicPerm) {
+      requestMicPerm();
+    }
+
+    if (worldCenterRef.current) clearSuggestion();
+
+    Animated.timing(videoModeMorph, {
+      toValue: isVid ? 1 : 0,
+      duration: 210,
+      easing: Easing.out(Easing.cubic),
+      useNativeDriver: false,
+    }).start();
+  };
+
+  const navDragStartXRef = useRef(NAV_ITEM_W);
+
+  const navPanResponder = useRef(
+    PanResponder.create({
+      onStartShouldSetPanResponder: () => false,
+      onMoveShouldSetPanResponder: (_, g) =>
+        !isRecordingRef.current && Math.abs(g.dx) > 5 && Math.abs(g.dx) > Math.abs(g.dy),
+      onPanResponderGrant: () => {
+        navDragStartXRef.current = captureModeRef.current === 'video' ? 0 : NAV_ITEM_W;
+        Animated.spring(capsuleScale, {
+          toValue: 1.07,
+          tension: 240,
+          friction: 18,
+          useNativeDriver: true,
+        }).start();
+      },
+      onPanResponderMove: (_, g) => {
+        const raw = navDragStartXRef.current + g.dx;
+        let clamped = raw;
+        if (raw < 0) clamped = raw * 0.16;
+        else if (raw > NAV_ITEM_W) clamped = NAV_ITEM_W + (raw - NAV_ITEM_W) * 0.16;
+
+        pillCapsuleX.setValue(clamped);
+
+        const nextHover = clamped < NAV_ITEM_W / 2 ? 'video' : 'photo';
+        if (nextHover !== navHoverModeRef.current) {
+          navHoverModeRef.current = nextHover;
+          setNavHoverMode(nextHover);
+          Haptics.selectionAsync();
+        }
+      },
+      onPanResponderRelease: () => {
+        Animated.spring(capsuleScale, {
+          toValue: 1,
+          tension: 220,
+          friction: 18,
+          useNativeDriver: true,
+        }).start();
+        switchCaptureMode(navHoverModeRef.current);
+      },
+      onPanResponderTerminate: () => {
+        Animated.spring(capsuleScale, {
+          toValue: 1,
+          tension: 220,
+          friction: 18,
+          useNativeDriver: true,
+        }).start();
+        switchCaptureMode(captureModeRef.current);
+      },
+    })
+  ).current;
+
+  useEffect(() => {
+    Animated.spring(presetSlideX, {
+      toValue: presetIndex * 48,
+      tension: 210,
+      friction: 22,
+      useNativeDriver: true,
+    }).start();
+  }, [presetIndex]);
+
+  const effectiveAspectKey = captureMode === 'video' ? '16:9' : aspectKey;
+
+  const activeFrame = useMemo(() => {
+    const wh = ASPECT_OPTIONS[effectiveAspectKey].wh;
+    let width = SCREEN_W;
+    let height = Math.round(SCREEN_W / wh);
+
+    const maxH = SCREEN_H - 116;
+    if (height > maxH) {
+      height = maxH;
+      width = Math.round(height * wh);
+    }
+
+    const left = Math.round((SCREEN_W - width) / 2);
+    let top = 112;
+    if (effectiveAspectKey === '16:9') {
+      top = 54;
+    } else if (effectiveAspectKey === '1:1') {
+      top = Math.round(112 + (Math.round(SCREEN_W / (3 / 4)) - height) / 2);
+    }
+
+    const bottomSpace = SCREEN_H - (top + height);
+    const zoomBottom = Math.max(204, bottomSpace + 18);
+
+    return { left, top, width, height, wh, zoomBottom };
+  }, [effectiveAspectKey]);
+
+  const activeFrameRef = useRef(activeFrame);
+  useEffect(() => {
+    activeFrameRef.current = activeFrame;
+  }, [activeFrame]);
+
+  const topMaskY = useRef(new Animated.Value(activeFrame.top)).current;
+  const bottomMaskY = useRef(new Animated.Value(activeFrame.top + activeFrame.height)).current;
+  const zoomBottomAnim = useRef(new Animated.Value(activeFrame.zoomBottom)).current;
+
+  const gridTopAnim = useRef(new Animated.Value(activeFrame.top)).current;
+  const gridLeftAnim = useRef(new Animated.Value(activeFrame.left)).current;
+  const gridWidthAnim = useRef(new Animated.Value(activeFrame.width)).current;
+  const gridHeightAnim = useRef(new Animated.Value(activeFrame.height)).current;
+
+  useEffect(() => {
+    const nativeSpring = { tension: 120, friction: 17, useNativeDriver: true };
+    const layoutSpring = { tension: 120, friction: 17, useNativeDriver: false };
+
+    Animated.parallel([
+      Animated.spring(topMaskY, { toValue: activeFrame.top, ...nativeSpring }),
+      Animated.spring(bottomMaskY, { toValue: activeFrame.top + activeFrame.height, ...nativeSpring }),
+      Animated.spring(zoomBottomAnim, { toValue: activeFrame.zoomBottom, ...nativeSpring }),
+    ]).start();
+
+    Animated.parallel([
+      Animated.spring(gridTopAnim, { toValue: activeFrame.top, ...layoutSpring }),
+      Animated.spring(gridLeftAnim, { toValue: activeFrame.left, ...layoutSpring }),
+      Animated.spring(gridWidthAnim, { toValue: activeFrame.width, ...layoutSpring }),
+      Animated.spring(gridHeightAnim, { toValue: activeFrame.height, ...layoutSpring }),
+    ]).start();
+  }, [activeFrame]);
+
+  const openDial = () => {
+    if (dialTimerRef.current) clearTimeout(dialTimerRef.current);
+    setDialOpen(true);
+    Animated.spring(dialAnim, {
+      toValue: 1,
+      tension: 160,
+      friction: 17,
+      useNativeDriver: true,
+    }).start();
+  };
+
+  const closeDial = () => {
+    if (dialTimerRef.current) clearTimeout(dialTimerRef.current);
+    Animated.timing(dialAnim, {
+      toValue: 0,
+      duration: 190,
+      easing: Easing.out(Easing.cubic),
+      useNativeDriver: true,
+    }).start(({ finished }) => {
+      if (finished) setDialOpen(false);
+    });
+  };
+
+  const scheduleDialClose = (delay = 400) => {
+    if (dialTimerRef.current) clearTimeout(dialTimerRef.current);
+    dialTimerRef.current = setTimeout(closeDial, delay);
+  };
+
+  const openSubSheet = (sheetKey) => {
+    Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
+    closeDial();
+    setLastSubSheet(sheetKey);
+    setDrawerMode(sheetKey);
+  };
+
+  const isSubSheetOpen = drawerMode !== 'none' && drawerMode !== 'menu';
+
+  useEffect(() => {
+    const showMenu = drawerMode === 'menu';
+    const showSub = drawerMode !== 'none' && drawerMode !== 'menu';
+    const springIn = { tension: 140, friction: 17, useNativeDriver: true };
+    const timingOut = { duration: 170, easing: Easing.out(Easing.cubic), useNativeDriver: true };
+
+    Animated.parallel([
+      showMenu
+        ? Animated.spring(menuDrawerAnim, { toValue: 1, ...springIn })
+        : Animated.timing(menuDrawerAnim, { toValue: 0, ...timingOut }),
+      showSub
+        ? Animated.spring(subSheetAnim, { toValue: 1, ...springIn })
+        : Animated.timing(subSheetAnim, { toValue: 0, ...timingOut }),
+      Animated.timing(controlsFadeAnim, {
+        toValue: drawerMode === 'none' ? 1 : 0,
+        duration: 160,
+        easing: Easing.out(Easing.cubic),
+        useNativeDriver: true,
+      }),
+    ]).start();
+  }, [drawerMode]);
+
+  const projectWorldBox = (updateDimensions = false) => {
+    const centerRay = worldCenterRef.current;
+    const R = currentRotMatRef.current;
+    if (!centerRay || !R) return;
+
+    const frame = activeFrameRef.current;
+    const d = mulMatTVec(R, centerRay);
+
+    if (d[2] >= -0.05) {
+      if (boxVisibleRef.current) {
+        boxVisibleRef.current = false;
+        setBoxVisible(false);
+      }
+      return;
+    }
+
+    if (!boxVisibleRef.current) {
+      boxVisibleRef.current = true;
+      setBoxVisible(true);
+    }
+
+    const fNow = BASE_FOCAL_RATIO * SCREEN_H * zoomFactorRef.current;
+    const rawCx = SCREEN_W / 2 + fNow * (d[0] / -d[2]);
+    const rawCy = SCREEN_H / 2 - fNow * (d[1] / -d[2]);
+
+    if (!smoothPosRef.current.ready) {
+      smoothPosRef.current = { x: rawCx, y: rawCy, ready: true };
+    } else {
+      const alpha = 0.38;
+      smoothPosRef.current.x += (rawCx - smoothPosRef.current.x) * alpha;
+      smoothPosRef.current.y += (rawCy - smoothPosRef.current.y) * alpha;
+    }
+
+    const cx = smoothPosRef.current.x;
+    const cy = smoothPosRef.current.y;
+
+    const zoomScale = zoomFactorRef.current / baseScanZoomRef.current;
+    const w = baseBoxSizeRef.current.w * zoomScale;
+    const h = baseBoxSizeRef.current.h * zoomScale;
+
+    if (
+      updateDimensions ||
+      Math.abs(w - boxDimsRef.current.w) > 1.5 ||
+      Math.abs(h - boxDimsRef.current.h) > 1.5
+    ) {
+      boxDimsRef.current = { w, h };
+      setBoxDims({ w, h });
+    }
+
+    boxPosX.setValue(cx - w / 2);
+    boxPosY.setValue(cy - h / 2);
+
+    const frameCx = frame.left + frame.width / 2;
+    const frameCy = frame.top + frame.height / 2;
+    const distFromCenter = Math.hypot(cx - frameCx, cy - frameCy);
+    const isCentered = distFromCenter < 52;
+    const isFilled = w >= frame.width * 0.80;
+
+    let nextState = 'off';
+    if (isCentered && isFilled) nextState = 'perfect';
+    else if (isCentered) nextState = 'centered';
+
+    if (nextState !== alignStateRef.current) {
+      alignStateRef.current = nextState;
+      setAlignState(nextState);
+      if (nextState === 'perfect') {
+        Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
+      } else if (nextState === 'centered') {
+        Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
+      }
+    }
+  };
+
+  const updateZoomFactor = (nextVal, withHaptics = false) => {
+    const minZ = minZoomFactorRef.current;
+    const prevZ = zoomFactorRef.current;
+    const clamped = Math.max(minZ, Math.min(8.0, nextVal));
+
+    zoomFactorRef.current = clamped;
+    setZoomFactor(clamped);
+    projectWorldBox(true);
+
+    if (!isPresetAnimatingRef.current) {
+      const idx = clamped < 0.85 ? 0 : clamped < 1.65 ? 1 : 2;
+      if (idx !== presetIndexRef.current) {
+        presetIndexRef.current = idx;
+        setPresetIndex(idx);
+      }
+    }
+
+    if (withHaptics) {
+      let hitDetent = null;
+      for (const d of ZOOM_DETENTS) {
+        if (d < minZ) continue;
+        const crossed = (prevZ < d && clamped >= d) || (prevZ > d && clamped <= d);
+        const inside = Math.abs(clamped - d) < 0.035;
+        if (crossed || (inside && lastDetentHitRef.current !== d)) {
+          hitDetent = d;
+          break;
+        }
+      }
+
+      if (hitDetent !== null) {
+        lastDetentHitRef.current = hitDetent;
+        lastHapticTickRef.current = Math.round(clamped * 10);
+        Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium);
+      } else {
+        if (lastDetentHitRef.current !== null && Math.abs(clamped - lastDetentHitRef.current) > 0.09) {
+          lastDetentHitRef.current = null;
+        }
+        const tick = Math.round(clamped * (clamped < 1 ? 20 : 10));
+        if (tick !== lastHapticTickRef.current) {
+          lastHapticTickRef.current = tick;
+          Haptics.selectionAsync();
+        }
+      }
+    }
+  };
+
+  const animateZoomTo = (targetVal, withDetentHaptic = true, targetIdx = null) => {
+    if (zoomRafRef.current) cancelAnimationFrame(zoomRafRef.current);
+    const startVal = zoomFactorRef.current;
+    const clampedTarget = Math.max(minZoomFactorRef.current, Math.min(8.0, targetVal));
+
+    if (targetIdx !== null) {
+      isPresetAnimatingRef.current = true;
+      presetIndexRef.current = targetIdx;
+      setPresetIndex(targetIdx);
+    }
+
+    if (withDetentHaptic) {
+      Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium);
+      lastDetentHitRef.current = clampedTarget;
+    }
+
+    const logStart = Math.log2(startVal);
+    const logTarget = Math.log2(clampedTarget);
+    const octaves = Math.abs(logTarget - logStart);
+    if (octaves < 0.005) {
+      updateZoomFactor(clampedTarget, false);
+      isPresetAnimatingRef.current = false;
+      return;
+    }
+
+    const duration = Math.round(210 + octaves * 55);
+    const startTime = Date.now();
+
+    const step = () => {
+      const t = Math.min(1, (Date.now() - startTime) / duration);
+      const eased = 1 - Math.pow(1 - t, 3);
+      const val = t >= 1 ? clampedTarget : Math.pow(2, logStart + (logTarget - logStart) * eased);
+      updateZoomFactor(val, false);
+      if (t < 1) {
+        zoomRafRef.current = requestAnimationFrame(step);
+      } else {
+        isPresetAnimatingRef.current = false;
+        zoomRafRef.current = null;
+      }
+    };
+
+    zoomRafRef.current = requestAnimationFrame(step);
+  };
+
+  const snapIfNearDetent = () => {
+    const curr = zoomFactorRef.current;
+    const presets = [
+      { d: 0.5, idx: 0 },
+      { d: 1, idx: 1 },
+      { d: 2, idx: 2 },
+    ];
+    for (const p of presets) {
+      if (p.d < minZoomFactorRef.current) continue;
+      if (Math.abs(curr - p.d) < 0.05 && Math.abs(curr - p.d) > 0.002) {
+        animateZoomTo(p.d, false, p.idx);
+        return;
+      }
+    }
+  };
+
+  // Two-finger Pinch-to-Zoom
+  const pinchStartDistRef = useRef(null);
+  const pinchStartFactorRef = useRef(1.0);
+
+  const pinchResponder = useRef(
+    PanResponder.create({
+      onStartShouldSetPanResponder: (evt) => evt.nativeEvent.touches.length === 2,
+      onMoveShouldSetPanResponder: (evt) => evt.nativeEvent.touches.length === 2,
+      onPanResponderGrant: (evt) => {
+        const touches = evt.nativeEvent.touches;
+        if (touches.length === 2) {
+          if (zoomRafRef.current) cancelAnimationFrame(zoomRafRef.current);
+          isPresetAnimatingRef.current = false;
+          pinchStartDistRef.current = Math.hypot(
+            touches[0].pageX - touches[1].pageX,
+            touches[0].pageY - touches[1].pageY
+          );
+          pinchStartFactorRef.current = zoomFactorRef.current;
+          setDrawerMode('none');
+          openDial();
+        }
+      },
+      onPanResponderMove: (evt) => {
+        const touches = evt.nativeEvent.touches;
+        if (touches.length === 2) {
+          const dist = Math.hypot(
+            touches[0].pageX - touches[1].pageX,
+            touches[0].pageY - touches[1].pageY
+          );
+          if (pinchStartDistRef.current === null) {
+            pinchStartDistRef.current = dist;
+            pinchStartFactorRef.current = zoomFactorRef.current;
+            return;
+          }
+          const ratio = dist / Math.max(30, pinchStartDistRef.current);
+          const rawTarget = pinchStartFactorRef.current * Math.pow(ratio, 1.15);
+          const smoothed = zoomFactorRef.current + (rawTarget - zoomFactorRef.current) * 0.4;
+          updateZoomFactor(smoothed, true);
+        }
+      },
+      onPanResponderRelease: () => {
+        pinchStartDistRef.current = null;
+        snapIfNearDetent();
+        scheduleDialClose(420);
+      },
+      onPanResponderTerminate: () => {
+        pinchStartDistRef.current = null;
+        scheduleDialClose(400);
+      },
+    })
+  ).current;
+
+  // Curved Zoom Wheel Scrubber
+  const dialStartLogRef = useRef(0);
+
+  const dialResponder = useRef(
+    PanResponder.create({
+      onStartShouldSetPanResponder: () => false,
+      onMoveShouldSetPanResponder: (_, g) => Math.abs(g.dx) > 6,
+      onPanResponderGrant: () => {
+        if (zoomRafRef.current) cancelAnimationFrame(zoomRafRef.current);
+        isPresetAnimatingRef.current = false;
+        dialStartLogRef.current = Math.log2(zoomFactorRef.current);
+        setDrawerMode('none');
+        openDial();
+      },
+      onPanResponderMove: (_, g) => {
+        const deltaLog = -g.dx / 105;
+        const rawTarget = Math.pow(2, dialStartLogRef.current + deltaLog);
+        const smoothed = zoomFactorRef.current + (rawTarget - zoomFactorRef.current) * 0.45;
+        updateZoomFactor(smoothed, true);
+      },
+      onPanResponderRelease: () => {
+        snapIfNearDetent();
+        scheduleDialClose(400);
+      },
+      onPanResponderTerminate: () => {
+        scheduleDialClose(400);
+      },
+    })
+  ).current;
+
+  // CoreMotion 3D Attitude + Always-On Horizon & Flat-Lay Level
+  useEffect(() => {
+    DeviceMotion.setUpdateInterval(16);
+    let lastTiltUpdate = 0;
+
+    const sub = DeviceMotion.addListener((data) => {
+      if (!data.rotation) return;
+      const { alpha, beta, gamma } = data.rotation;
+      const R = buildRotationMatrix(alpha, beta, gamma);
+      currentRotMatRef.current = R;
+
+      if (worldCenterRef.current) {
+        projectWorldBox(false);
+      }
+
+      const upX = R[6];
+      const upY = R[7];
+      const upZ = R[8];
+      const flat = Math.abs(upZ) > 0.88;
+
+      if (flat !== isFlatLayRef.current) {
+        isFlatLayRef.current = flat;
+        setIsFlatLay(flat);
+      }
+
+      let deadLevel = false;
+      if (flat) {
+        const clampedX = Math.max(-44, Math.min(44, upX * 125));
+        const clampedY = Math.max(-44, Math.min(44, -upY * 125));
+        deadLevel = Math.hypot(upX, upY) < 0.036;
+        flatXAnim.setValue(deadLevel ? 0 : clampedX);
+        flatYAnim.setValue(deadLevel ? 0 : clampedY);
+      } else {
+        const rawRollDeg = Math.atan2(upX, upY) * (180 / Math.PI);
+        const showHorizon = Math.abs(rawRollDeg) < 28;
+        if (showHorizon !== horizonVisibleRef.current) {
+          horizonVisibleRef.current = showHorizon;
+          setHorizonVisible(showHorizon);
+        }
+        deadLevel = Math.abs(rawRollDeg) < 1.3;
+        levelRollAnim.setValue(deadLevel ? 0 : Math.max(-45, Math.min(45, rawRollDeg)));
+
+        const now = Date.now();
+        if (now - lastTiltUpdate > 65) {
+          lastTiltUpdate = now;
+          setTiltDeg(Math.max(-45, Math.min(45, rawRollDeg)));
+        }
+      }
+
+      if (deadLevel !== isDeadLevelRef.current) {
+        isDeadLevelRef.current = deadLevel;
+        setIsDeadLevel(deadLevel);
+        if (deadLevel && levelEnabledRef.current && !hasSuggestionRef.current) {
+          Haptics.selectionAsync();
+        }
+      }
+    });
+
+    return () => sub.remove();
+  }, []);
+
+  const clearSuggestion = () => {
+    if (!worldCenterRef.current && !hasSuggestion) return;
+    Animated.parallel([
+      Animated.timing(boxAppearAnim, {
+        toValue: 0,
+        duration: 180,
+        easing: Easing.out(Easing.cubic),
+        useNativeDriver: true,
+      }),
+      Animated.timing(tipFadeAnim, { toValue: 0, duration: 160, useNativeDriver: true }),
+    ]).start(() => {
+      worldCenterRef.current = null;
+      smoothPosRef.current.ready = false;
+      alignStateRef.current = 'off';
+      setHasSuggestion(false);
+      setAlignState('off');
+      setCoach((p) => ({ ...p, tip: '' }));
+    });
+  };
+
+  const selectAspect = (key) => {
+    Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
+    aspectKeyRef.current = key;
+    setAspectKey(key);
+    if (worldCenterRef.current) clearSuggestion();
+  };
+
+  const quickCycleFlash = () => {
+    Haptics.selectionAsync();
+    setFlashMode((prev) => (prev === 'off' ? 'auto' : prev === 'auto' ? 'on' : 'off'));
+  };
+
+  // Zero-blink native takeSnapshot for AI Composition Scan (works in both Photo & Video)
+  const handleFindFrame = async () => {
+    if (!cameraReady || !cameraRef.current || isScanning || isRecordingRef.current) return;
+    Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
+    setDrawerMode('none');
+    setIsScanning(true);
+
+    Animated.timing(tipFadeAnim, { toValue: 1, duration: 180, useNativeDriver: true }).start();
+
+    try {
+      const captureRotMat = currentRotMatRef.current;
+      const captureZoom = zoomFactorRef.current;
+      const frame = activeFrameRef.current;
+      const isVid = captureModeRef.current === 'video';
+      const aspectCfg = ASPECT_OPTIONS[isVid ? '16:9' : aspectKeyRef.current];
+
+      const snap = await cameraRef.current.takeSnapshot({ quality: 65 });
+      const snapUri = ensureFileUri(snap.path);
+
+      const cropRect = getAspectCrop(snap.width, snap.height, aspectCfg.wh);
+      const processed = await ImageManipulator.manipulateAsync(
+        snapUri,
+        [{ crop: cropRect }, { resize: { width: 384 } }],
+        { compress: 0.65, format: ImageManipulator.SaveFormat.JPEG, base64: true }
+      );
+
+      const promptHint = isVid ? '9:16 vertical cinematic video' : aspectCfg.prompt;
+      const result = await analyzeFrame(processed.base64, promptHint);
+
+      if (Array.isArray(result.box_2d) && result.box_2d.length === 4 && captureRotMat) {
+        const [ymin, xmin, ymax, xmax] = result.box_2d;
+
+        let cxLocal = (((xmin + xmax) / 2) / 1000) * frame.width;
+        let cyLocal = (((ymin + ymax) / 2) / 1000) * frame.height;
+        const rawW = Math.max(40, ((xmax - xmin) / 1000) * frame.width);
+        const rawH = Math.max(40, ((ymax - ymin) / 1000) * frame.height);
+
+        let h = Math.sqrt((rawW * rawH) / frame.wh);
+        h = Math.max(frame.height * 0.28, Math.min(frame.height * 0.78, h));
+        const w = h * frame.wh;
+
+        cxLocal = Math.max(w / 2, Math.min(frame.width - w / 2, cxLocal));
+        cyLocal = Math.max(h / 2, Math.min(frame.height - h / 2, cyLocal));
+
+        const sx0 = frame.left + cxLocal;
+        const sy0 = frame.top + cyLocal;
+        const f0 = BASE_FOCAL_RATIO * SCREEN_H * captureZoom;
+
+        const rayCam = [(sx0 - SCREEN_W / 2) / f0, -(sy0 - SCREEN_H / 2) / f0, -1];
+        worldCenterRef.current = mulMatVec(captureRotMat, rayCam);
+        baseBoxSizeRef.current = { w, h };
+        baseScanZoomRef.current = captureZoom;
+        smoothPosRef.current.ready = false;
+
+        boxVisibleRef.current = true;
+        alignStateRef.current = 'off';
+        setBoxVisible(true);
+        setAlignState('off');
+        setHasSuggestion(true);
+
+        projectWorldBox(true);
+
+        boxAppearAnim.setValue(0);
+        Animated.spring(boxAppearAnim, {
+          toValue: 1,
+          tension: 120,
+          friction: 14,
+          useNativeDriver: true,
+        }).start();
+      }
+
+      setCoach({
+        subject: result.subject,
+        direction: result.direction,
+        tip: result.tip,
+        recommended_zoom: result.recommended_zoom,
+      });
+    } catch (err) {
+      console.warn('Scan error:', err.message);
+      setCoach((prev) => ({ ...prev, tip: 'could not analyze — try again' }));
+    } finally {
+      setIsScanning(false);
+    }
+  };
+
+  // Full-resolution native photo capture (clean, untouched)
+  const executePhotoCapture = async () => {
+    if (!cameraRef.current || !cameraReady) return;
+
+    clearSuggestion();
+    Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium);
+
+    flashOpacityAnim.setValue(0);
+    Animated.sequence([
+      Animated.timing(flashOpacityAnim, { toValue: 0.75, duration: 45, useNativeDriver: true }),
+      Animated.timing(flashOpacityAnim, { toValue: 0, duration: 130, easing: Easing.out(Easing.quad), useNativeDriver: true }),
+    ]).start();
+
+    try {
+      const photo = await cameraRef.current.takePhoto({
+        flash: device?.hasFlash ? flashMode : 'off',
+        enableShutterSound: true,
+      });
+
+      const photoUri = ensureFileUri(photo.path);
+      const aspectCfg = ASPECT_OPTIONS[aspectKeyRef.current];
+      const cropRect = getAspectCrop(photo.width, photo.height, aspectCfg.wh);
+
+      const cropped = await ImageManipulator.manipulateAsync(
+        photoUri,
+        [{ crop: cropRect }],
+        { compress: 1.0, format: ImageManipulator.SaveFormat.JPEG }
+      );
+
+      setLastMediaUri(cropped.uri);
+      setLastMediaIsVideo(false);
+      thumbScaleAnim.setValue(0.7);
+      Animated.spring(thumbScaleAnim, {
+        toValue: 1,
+        tension: 180,
+        friction: 13,
+        useNativeDriver: true,
+      }).start();
+
+      let granted = mediaPerm?.granted;
+      if (!granted) {
+        const req = await requestMediaPerm();
+        granted = req.granted;
+      }
+      if (granted) {
+        await MediaLibrary.Asset.create(cropped.uri);
+      }
+    } catch (err) {
+      console.warn('Capture failed:', err.message);
+    }
+  };
+
+  const handlePhotoShutter = () => {
+    if (countdownLeft > 0) {
+      if (countdownTimerRef.current) clearInterval(countdownTimerRef.current);
+      countdownTimerRef.current = null;
+      setCountdownLeft(0);
+      Haptics.selectionAsync();
+      return;
+    }
+
+    if (timerSec > 0) {
+      let remaining = timerSec;
+      setCountdownLeft(remaining);
+      Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
+
+      const popNum = () => {
+        countdownScale.setValue(1.32);
+        Animated.spring(countdownScale, { toValue: 1, tension: 180, friction: 14, useNativeDriver: true }).start();
+      };
+      popNum();
+
+      countdownTimerRef.current = setInterval(() => {
+        remaining -= 1;
+        if (remaining <= 0) {
+          clearInterval(countdownTimerRef.current);
+          countdownTimerRef.current = null;
+          setCountdownLeft(0);
+          executePhotoCapture();
+        } else {
+          setCountdownLeft(remaining);
+          Haptics.selectionAsync();
+          popNum();
+        }
+      }, 1000);
+    } else {
+      executePhotoCapture();
+    }
+  };
+
+  // Native VisionCamera Video Recording (locked 30 / 60 / 120 FPS + cinematic stabilization)
+  const handleVideoToggle = async () => {
+    if (!cameraRef.current || (!isRecordingRef.current && !cameraReady)) return;
+
+    if (isRecordingRef.current) {
+      Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
+      await cameraRef.current.stopRecording();
+      return;
+    }
+
+    clearSuggestion();
+    setDrawerMode('none');
+
+    if (!hasMicPerm) {
+      await requestMicPerm();
+    }
+
+    Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium);
+    isRecordingRef.current = true;
+    setIsRecording(true);
+    setRecordingSec(0);
+
+    Animated.spring(recordMorph, {
+      toValue: 1,
+      tension: 190,
+      friction: 18,
+      useNativeDriver: false,
+    }).start();
+
+    recordIntervalRef.current = setInterval(() => {
+      setRecordingSec((s) => s + 1);
+    }, 1000);
+
+    cameraRef.current.startRecording({
+      flash: device?.hasTorch && flashMode === 'on' ? 'on' : 'off',
+      fileType: 'mp4',
+      onRecordingFinished: async (video) => {
+        if (recordIntervalRef.current) clearInterval(recordIntervalRef.current);
+        recordIntervalRef.current = null;
+        isRecordingRef.current = false;
+        setIsRecording(false);
+        Animated.spring(recordMorph, { toValue: 0, tension: 190, friction: 18, useNativeDriver: false }).start();
+
+        const uri = ensureFileUri(video.path);
+        setLastMediaUri(uri);
+        setLastMediaIsVideo(true);
+        thumbScaleAnim.setValue(0.7);
+        Animated.spring(thumbScaleAnim, { toValue: 1, tension: 180, friction: 13, useNativeDriver: true }).start();
+
+        try {
+          let granted = mediaPerm?.granted;
+          if (!granted) {
+            const req = await requestMediaPerm();
+            granted = req.granted;
+          }
+          if (granted) {
+            await MediaLibrary.Asset.create(uri);
+          }
+        } catch (saveErr) {
+          console.warn('Video save error:', saveErr.message);
+        }
+      },
+      onRecordingError: (err) => {
+        console.warn('Video record error:', err.message);
+        if (recordIntervalRef.current) clearInterval(recordIntervalRef.current);
+        recordIntervalRef.current = null;
+        isRecordingRef.current = false;
+        setIsRecording(false);
+        Animated.spring(recordMorph, { toValue: 0, tension: 190, friction: 18, useNativeDriver: false }).start();
+      },
+    });
+  };
+
+  const handleMainShutterPress = () => {
+    if (captureModeRef.current === 'video') {
+      handleVideoToggle();
+    } else {
+      handlePhotoShutter();
+    }
+  };
+
+  const handleFlipCamera = () => {
+    if (isRecordingRef.current) return;
+    Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
+    flipCountRef.current += 1;
+    Animated.spring(flipRotAnim, {
+      toValue: flipCountRef.current,
+      tension: 120,
+      friction: 14,
+      useNativeDriver: true,
+    }).start();
+    setFacing((f) => (f === 'back' ? 'front' : 'back'));
+  };
+
+  if (!hasCamPerm) {
+    return (
+      <View style={styles.permContainer}>
+        <Text style={styles.permText}>Camera access is needed for live framing.</Text>
+        <TouchableOpacity style={styles.permBtn} onPress={requestCamPerm}>
+          <Text style={styles.permBtnText}>Grant Camera Permission</Text>
+        </TouchableOpacity>
+      </View>
+    );
+  }
+
+  if (!device) {
+    return (
+      <View style={styles.permContainer}>
+        <ActivityIndicator color="#FFD60A" />
+      </View>
+    );
+  }
+
+  const isLevel = Math.abs(tiltDeg) < 2;
+  const frameColor = alignState === 'perfect' ? '#30D158' : '#FFD60A';
+  const currentAngle = Math.log2(zoomFactor) * DEG_PER_DOUBLING;
+  const wheelRotation = -currentAngle;
+  const currentMM = Math.round(zoomFactor * 26);
+
+  const formatZoomBadge = (val) => {
+    if (val < 1) return `${val.toFixed(1).replace(/^0/, '')}x`;
+    return `${val.toFixed(1).replace('.0', '')}x`;
+  };
+
+  const statusTip = isScanning
+    ? 'finding best frame...'
+    : alignState === 'perfect'
+    ? 'perfect frame — take the shot'
+    : alignState === 'centered'
+    ? 'centered — zoom in to fill frame'
+    : coach.tip;
+
+  const pillsOpacity = dialAnim.interpolate({ inputRange: [0, 0.45, 1], outputRange: [1, 0, 0] });
+  const pillsScale = dialAnim.interpolate({ inputRange: [0, 1], outputRange: [1, 0.85] });
+
+  const arcTranslateY = dialAnim.interpolate({ inputRange: [0, 1], outputRange: [34, 0] });
+  const arcScale = dialAnim.interpolate({ inputRange: [0, 1], outputRange: [0.92, 1] });
+
+  const zoomTranslateY = Animated.multiply(zoomBottomAnim, -1);
+  const tipTranslateY = Animated.subtract(zoomTranslateY, 50);
+
+  const subSheetTranslateY = subSheetAnim.interpolate({ inputRange: [0, 1], outputRange: [64, 0] });
+  const subSheetScale = subSheetAnim.interpolate({ inputRange: [0, 1], outputRange: [0.95, 1] });
+
+  const flipSpin = flipRotAnim.interpolate({ inputRange: [0, 1], outputRange: ['0deg', '180deg'] });
+  const boxEntryScale = boxAppearAnim.interpolate({ inputRange: [0, 1], outputRange: [0.88, 1] });
+
+  const shutterBgColor = videoModeMorph.interpolate({
+    inputRange: [0, 1],
+    outputRange: ['#FFFFFF', '#FF3B30'],
+  });
+  const shutterCoreSize = recordMorph.interpolate({
+    inputRange: [0, 1],
+    outputRange: [61, 30],
+  });
+  const shutterCoreRadius = recordMorph.interpolate({
+    inputRange: [0, 1],
+    outputRange: [30.5, 7],
+  });
+
+  const evActive = Math.abs(evValue) >= 0.05;
+  const torchMode = captureMode === 'video' && flashMode === 'on' && device.hasTorch ? 'on' : 'off';
+  const frameCenterY = activeFrame.top + activeFrame.height / 2;
+
   return (
-    <View style={styles.container}>
-      <Text>Open up App.js to start working on your app!</Text>
-      <StatusBar style="auto" />
+    <View style={styles.container} {...pinchResponder.panHandlers}>
+      <StatusBar barStyle="light-content" />
+
+      {/* Native AVFoundation Multi-Cam Engine (react-native-vision-camera) */}
+      <Camera
+        ref={cameraRef}
+        style={StyleSheet.absoluteFill}
+        device={device}
+        format={format}
+        isActive={true}
+        photo={true}
+        video={true}
+        audio={hasMicPerm}
+        zoom={visionZoom}
+        exposure={hardwareExposure}
+        fps={captureMode === 'video' ? effectiveFps : undefined}
+        torch={torchMode}
+        lowLightBoost={lowLightBoost && Boolean(device.supportsLowLightBoost)}
+        photoQualityBalance="quality"
+        videoStabilizationMode="cinematic-extended"
+        onInitialized={() => setCameraReady(true)}
+      />
+
+      {/* Shutter Capture Blink Overlay */}
+      <Animated.View
+        pointerEvents="none"
+        style={[StyleSheet.absoluteFill, { backgroundColor: '#000', opacity: flashOpacityAnim, zIndex: 3 }]}
+      />
+
+      {/* Translucent Top & Bottom "View Outside the Frame" Bars */}
+      <Animated.View
+        pointerEvents="none"
+        style={[
+          styles.translucentMaskBar,
+          { top: -SCREEN_H, transform: [{ translateY: topMaskY }], zIndex: 4 },
+        ]}
+      />
+      <Animated.View
+        pointerEvents="none"
+        style={[
+          styles.translucentMaskBar,
+          { top: 0, transform: [{ translateY: bottomMaskY }], zIndex: 4 },
+        ]}
+      />
+
+      {/* Clipped Composition Grid + Ghost Reference Overlay */}
+      <CompositionOverlay
+        frameTop={gridTopAnim}
+        frameLeft={gridLeftAnim}
+        frameWidth={gridWidthAnim}
+        frameHeight={gridHeightAnim}
+        gridType={gridType}
+        spiralFlip={spiralFlip}
+        ghostUri={ghostUri}
+        ghostOpacity={ghostOpacity}
+      />
+
+      {/* Always-On Minimal Horizon & Automatic Top-Down Flat-Lay Level */}
+      <AlwaysOnLevel
+        enabled={levelEnabled}
+        hidden={hasSuggestion || drawerMode !== 'none'}
+        isFlatLay={isFlatLay}
+        isDeadLevel={isDeadLevel}
+        horizonVisible={horizonVisible}
+        rollAnim={levelRollAnim}
+        flatXAnim={flatXAnim}
+        flatYAnim={flatYAnim}
+        centerTop={frameCenterY}
+      />
+
+      {/* Viewfinder Single-Finger Touch Layer */}
+      <View style={styles.viewfinderTouchArea} {...viewfinderFocusResponder.panHandlers} />
+
+      {/* Yellow Focus Square + 60fps Sun Exposure Slider */}
+      <FocusExposureReticle
+        point={focusPoint}
+        evAnim={sunEvAnim}
+        hasEvOffset={evActive}
+        showSliderLine={sunDragging}
+        scaleAnim={focusScaleAnim}
+        opacityAnim={focusOpacityAnim}
+      />
+
+      {/* AE/AF LOCK Yellow Badge */}
+      {aeAfLocked && (
+        <View style={styles.aeAfLockWrap} pointerEvents="none">
+          <View style={styles.aeAfLockPill}>
+            <Text style={styles.aeAfLockText}>AE/AF LOCK</Text>
+          </View>
+        </View>
+      )}
+
+      {/* Tap-outside Backdrop to Dismiss Drawers */}
+      {drawerMode !== 'none' && (
+        <TouchableOpacity
+          activeOpacity={1}
+          style={[StyleSheet.absoluteFill, { zIndex: 30 }]}
+          onPress={() => setDrawerMode('none')}
+        />
+      )}
+
+      {/* 3D World-Anchored, Ratio-Locked AI Framing Box */}
+      {hasSuggestion && boxVisible && (
+        <Animated.View
+          pointerEvents="none"
+          style={[
+            styles.targetBox,
+            {
+              width: boxDims.w,
+              height: boxDims.h,
+              borderColor: frameColor,
+              opacity: boxAppearAnim,
+              transform: [
+                { translateX: boxPosX },
+                { translateY: boxPosY },
+                { scale: boxEntryScale },
+              ],
+            },
+          ]}
+        >
+          <View style={styles.levelContainer}>
+            <View
+              style={[
+                styles.levelLine,
+                {
+                  backgroundColor: isLevel ? '#30D158' : frameColor,
+                  transform: [{ rotate: `${tiltDeg}deg` }],
+                },
+              ]}
+            />
+            <View style={[styles.levelCrosshair, { backgroundColor: frameColor }]} />
+          </View>
+
+          <BlurView intensity={42} tint="dark" style={styles.subjectPill}>
+            <Text style={styles.subjectText} numberOfLines={1}>
+              {coach.subject}
+            </Text>
+            <Text style={styles.divider}>|</Text>
+            <Text style={[styles.arrowText, { color: frameColor }]}>
+              {alignState === 'perfect'
+                ? '✓'
+                : alignState === 'centered'
+                ? '⊕'
+                : DIRECTION_ARROWS[coach.direction] || '•'}
+            </Text>
+          </BlurView>
+        </Animated.View>
+      )}
+
+      {/* Full-Screen Timer Countdown Number Overlay */}
+      {countdownLeft > 0 && (
+        <View style={styles.countdownOverlay} pointerEvents="none">
+          <Animated.Text style={[styles.countdownNumber, { transform: [{ scale: countdownScale }] }]}>
+            {countdownLeft}
+          </Animated.Text>
+        </View>
+      )}
+
+      {/* Top Minimal iPhone 17 Status Bar */}
+      <View style={styles.topBar} pointerEvents="box-none">
+        {isRecording ? (
+          <View style={styles.recPill}>
+            <View style={styles.recDot} />
+            <Text style={styles.recTimeText}>{formatRecTime(recordingSec)}</Text>
+          </View>
+        ) : (
+          <>
+            {captureMode === 'video' ? (
+              <View style={styles.topLeftVideoRow}>
+                <TouchableOpacity activeOpacity={0.7} onPress={toggleVideoRes} style={styles.topVideoChip}>
+                  <Text style={[styles.topMpText, videoRes === '2160p' && { color: '#FFD60A' }]}>
+                    {videoResCfg.badge}
+                  </Text>
+                </TouchableOpacity>
+                <Text style={styles.topVideoDot}>·</Text>
+                <TouchableOpacity activeOpacity={0.7} onPress={cycleVideoFps} style={styles.topVideoChip}>
+                  <Text style={[styles.topMpText, videoFps === 120 && { color: '#FFD60A' }]}>
+                    {videoFps}
+                  </Text>
+                </TouchableOpacity>
+              </View>
+            ) : (
+              <TouchableOpacity
+                activeOpacity={0.7}
+                onPress={() => openSubSheet('resolution')}
+                style={styles.topLeftMpBtn}
+              >
+                <Text style={[styles.topMpText, resolutionKey === '48' && { color: '#FFD60A' }]}>
+                  {resolutionKey}MP
+                </Text>
+              </TouchableOpacity>
+            )}
+
+            <View style={styles.topIndicators}>
+              <TouchableOpacity activeOpacity={0.7} onPress={quickCycleFlash} style={styles.topIconHit}>
+                <Ionicons
+                  name={flashMode === 'off' ? 'flash-off-outline' : 'flash'}
+                  size={17}
+                  color={flashMode === 'on' ? '#FFD60A' : 'rgba(255,255,255,0.88)'}
+                />
+                {flashMode === 'auto' && <Text style={styles.topMiniA}>A</Text>}
+              </TouchableOpacity>
+
+              <TouchableOpacity activeOpacity={0.7} onPress={() => openSubSheet('exposure')} style={styles.topIconHit}>
+                <View style={{ alignItems: 'center' }}>
+                  <Text style={[styles.evTopText, evActive && { color: '#FFD60A' }]}>
+                    {formatEv(evValue)}
+                  </Text>
+                  <Text style={[styles.evSubText, evActive && { color: '#FFD60A' }]}>EV</Text>
+                </View>
+              </TouchableOpacity>
+
+              {captureMode === 'photo' && device.supportsLowLightBoost && (
+                <TouchableOpacity
+                  activeOpacity={0.7}
+                  onPress={() => {
+                    Haptics.selectionAsync();
+                    setLowLightBoost((v) => !v);
+                  }}
+                  style={styles.topIconHit}
+                >
+                  <Ionicons
+                    name={lowLightBoost ? 'moon' : 'moon-outline'}
+                    size={15}
+                    color={lowLightBoost ? '#FFD60A' : 'rgba(255,255,255,0.82)'}
+                  />
+                </TouchableOpacity>
+              )}
+
+              {captureMode === 'photo' && timerSec > 0 && (
+                <TouchableOpacity activeOpacity={0.7} onPress={() => openSubSheet('timer')} style={styles.topIconHit}>
+                  <Ionicons name="timer-outline" size={16} color="#FFD60A" />
+                  <Text style={styles.topMiniSec}>{timerSec}s</Text>
+                </TouchableOpacity>
+              )}
+
+              {Boolean(ghostUri) && (
+                <TouchableOpacity activeOpacity={0.7} onPress={() => openSubSheet('ghost')} style={styles.topIconHit}>
+                  <Ionicons name="layers-outline" size={15} color="#FFD60A" />
+                </TouchableOpacity>
+              )}
+            </View>
+
+            {hasSuggestion && (
+              <TouchableOpacity onPress={clearSuggestion} style={styles.clearGlassWrap}>
+                <BlurView intensity={35} tint="dark" style={styles.clearPill}>
+                  <Ionicons name="close" size={12} color="rgba(255,255,255,0.9)" />
+                  <Text style={styles.clearPillText}>Clear</Text>
+                </BlurView>
+              </TouchableOpacity>
+            )}
+          </>
+        )}
+      </View>
+
+      {/* Floating Coaching Tip Pill */}
+      {Boolean(statusTip) && drawerMode === 'none' && !isRecording && (
+        <Animated.View
+          pointerEvents="none"
+          style={[
+            styles.tipFloatingWrap,
+            {
+              opacity: Animated.multiply(tipFadeAnim, pillsOpacity),
+              transform: [{ translateY: tipTranslateY }, { scale: pillsScale }],
+            },
+          ]}
+        >
+          <BlurView intensity={40} tint="dark" style={styles.tipPill}>
+            <Text style={[styles.tipPillText, alignState === 'perfect' && { color: '#30D158' }]}>
+              {statusTip}
+            </Text>
+          </BlurView>
+        </Animated.View>
+      )}
+
+      {/* Compact Lower Curved Semicircular Zoom Wheel */}
+      <Animated.View
+        pointerEvents={dialOpen && drawerMode === 'none' ? 'auto' : 'none'}
+        {...dialResponder.panHandlers}
+        style={[
+          styles.arcOverlay,
+          {
+            opacity: dialAnim,
+            transform: [{ translateY: arcTranslateY }, { scale: arcScale }],
+          },
+        ]}
+      >
+        <BlurView intensity={42} tint="dark" style={styles.arcGlassCircle}>
+          <View style={styles.arcNeedleTriangle} />
+
+          <View style={styles.arcCenterReadout} pointerEvents="none">
+            <Text style={styles.arcReadoutZoom}>{zoomFactor.toFixed(1)}x</Text>
+            <Text style={styles.arcReadoutMm}>{currentMM}MM</Text>
+          </View>
+
+          {dialOpen && (
+            <View
+              pointerEvents="none"
+              style={[
+                styles.arcWheelSpinner,
+                { transform: [{ rotate: `${wheelRotation}deg` }] },
+              ]}
+            >
+              {DIAL_TICKS.map((t) => {
+                const distDeg = Math.abs(t.angle - currentAngle);
+                let labelOpacity = 0;
+                if (distDeg >= 15 && distDeg < 24) labelOpacity = (distDeg - 15) / 9;
+                else if (distDeg >= 24 && distDeg <= 44) labelOpacity = 1;
+                else if (distDeg > 44 && distDeg < 55) labelOpacity = 1 - (distDeg - 44) / 11;
+
+                return (
+                  <View
+                    key={t.id}
+                    style={[styles.arcTickArm, { transform: [{ rotate: `${t.angle}deg` }] }]}
+                  >
+                    <View style={[styles.arcTickBar, t.major && styles.arcTickBarMajor]} />
+                    {t.label && labelOpacity > 0.02 && (
+                      <View style={{ opacity: labelOpacity, alignItems: 'center' }}>
+                        <Text style={styles.arcTickLabel}>{t.label}</Text>
+                        {t.mm && <Text style={styles.arcTickMm}>{t.mm}</Text>}
+                      </View>
+                    )}
+                  </View>
+                );
+              })}
+            </View>
+          )}
+        </BlurView>
+      </Animated.View>
+
+      {/* Zoom Buttons (.5 | 1x | 2) */}
+      <Animated.View
+        pointerEvents={drawerMode === 'none' && !dialOpen ? 'auto' : 'none'}
+        style={[
+          styles.zoomRowWrap,
+          {
+            opacity: Animated.multiply(controlsFadeAnim, pillsOpacity),
+            transform: [{ translateY: zoomTranslateY }, { scale: pillsScale }],
+          },
+        ]}
+        {...dialResponder.panHandlers}
+      >
+        <View style={styles.zoomButtonsRow}>
+          <Animated.View
+            pointerEvents="none"
+            style={[
+              styles.zoomSlidingBubbleWrap,
+              { transform: [{ translateX: presetSlideX }] },
+            ]}
+          >
+            <BlurView intensity={32} tint="dark" style={styles.zoomActiveBubble} />
+          </Animated.View>
+
+          {[
+            { idx: 0, key: 0.5, label: '.5', activeLabel: '.5x', disabled: !ultraWideAvailable },
+            { idx: 1, key: 1, label: '1', activeLabel: '1x', disabled: false },
+            { idx: 2, key: 2, label: '2', activeLabel: '2x', disabled: false },
+          ].map((btn) => {
+            const isActive = presetIndex === btn.idx;
+            const displayText = isActive
+              ? isPresetAnimatingRef.current
+                ? btn.activeLabel
+                : formatZoomBadge(zoomFactor)
+              : btn.label;
+
+            return (
+              <TouchableOpacity
+                key={btn.label}
+                activeOpacity={0.75}
+                onPress={() => {
+                  if (btn.disabled) return;
+                  animateZoomTo(btn.key, true, btn.idx);
+                }}
+                style={[styles.zoomTapZone, btn.disabled && { opacity: 0.35 }]}
+              >
+                <Text style={isActive ? styles.zoomActiveText : styles.zoomInactiveText}>
+                  {displayText}
+                </Text>
+              </TouchableOpacity>
+            );
+          })}
+        </View>
+      </Animated.View>
+
+      {/* Main Shutter Row */}
+      <Animated.View
+        pointerEvents={drawerMode === 'menu' ? 'none' : 'box-none'}
+        style={[
+          styles.shutterRowContainer,
+          {
+            opacity: menuDrawerAnim.interpolate({ inputRange: [0, 1], outputRange: [1, 0] }),
+            transform: [
+              { translateY: menuDrawerAnim.interpolate({ inputRange: [0, 1], outputRange: [0, 24] }) },
+            ],
+          },
+        ]}
+      >
+        <Animated.View style={{ opacity: isRecording ? 0 : 1 }} pointerEvents={isRecording ? 'none' : 'auto'}>
+          <TouchableOpacity
+            activeOpacity={0.75}
+            onPress={handleFindFrame}
+            disabled={isScanning || isRecording}
+            style={styles.glassCircleOuter}
+          >
+            <BlurView
+              intensity={35}
+              tint="dark"
+              style={[
+                styles.glassCircleInner,
+                hasSuggestion && { borderColor: 'rgba(255,214,10,0.65)', borderWidth: 1.2 },
+              ]}
+            >
+              {isScanning ? (
+                <ActivityIndicator color="#FFD60A" size="small" />
+              ) : (
+                <Ionicons
+                  name="scan-outline"
+                  size={21}
+                  color={hasSuggestion ? '#FFD60A' : 'rgba(255,255,255,0.92)'}
+                />
+              )}
+            </BlurView>
+          </TouchableOpacity>
+        </Animated.View>
+
+        <TouchableOpacity
+          activeOpacity={1}
+          onPressIn={() => {
+            Animated.spring(shutterScaleAnim, {
+              toValue: 0.88,
+              tension: 260,
+              friction: 16,
+              useNativeDriver: true,
+            }).start();
+          }}
+          onPressOut={() => {
+            Animated.spring(shutterScaleAnim, {
+              toValue: 1,
+              tension: 220,
+              friction: 14,
+              useNativeDriver: true,
+            }).start();
+          }}
+          onPress={handleMainShutterPress}
+          style={styles.shutterRing}
+        >
+          <Animated.View style={{ transform: [{ scale: shutterScaleAnim }] }}>
+            <Animated.View
+              style={{
+                width: shutterCoreSize,
+                height: shutterCoreSize,
+                borderRadius: shutterCoreRadius,
+                backgroundColor: shutterBgColor,
+              }}
+            />
+          </Animated.View>
+        </TouchableOpacity>
+
+        <Animated.View
+          pointerEvents={drawerMode === 'none' && !isRecording ? 'auto' : 'none'}
+          style={{ opacity: isRecording ? 0 : controlsFadeAnim }}
+        >
+          <TouchableOpacity
+            activeOpacity={0.75}
+            onPress={() => {
+              Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
+              closeDial();
+              setDrawerMode('menu');
+            }}
+            style={styles.glassCircleOuter}
+          >
+            <BlurView intensity={35} tint="dark" style={styles.glassCircleInner}>
+              <SixDotsIcon />
+            </BlurView>
+          </TouchableOpacity>
+        </Animated.View>
+      </Animated.View>
+
+      {/* Bottom Bar */}
+      <Animated.View
+        pointerEvents={drawerMode === 'none' && !isRecording ? 'box-none' : 'none'}
+        style={[
+          styles.bottomBar,
+          {
+            opacity: isRecording ? 0 : controlsFadeAnim,
+            transform: [
+              { translateY: controlsFadeAnim.interpolate({ inputRange: [0, 1], outputRange: [22, 0] }) },
+            ],
+          },
+        ]}
+      >
+        <Animated.View style={[styles.thumbCircle, { transform: [{ scale: thumbScaleAnim }] }]}>
+          {lastMediaUri ? (
+            <View style={styles.thumbMediaWrap}>
+              <Image source={{ uri: lastMediaUri }} style={styles.thumbImg} />
+              {lastMediaIsVideo && (
+                <View style={styles.thumbVideoBadge}>
+                  <Ionicons name="videocam" size={12} color="#fff" />
+                </View>
+              )}
+            </View>
+          ) : (
+            <View style={styles.thumbEmpty} />
+          )}
+        </Animated.View>
+
+        <View style={styles.modePillOuter} {...navPanResponder.panHandlers}>
+          <BlurView intensity={40} tint="dark" style={styles.modePillGlass}>
+            <Animated.View
+              pointerEvents="none"
+              style={[
+                styles.modeActiveBubbleSlide,
+                {
+                  transform: [
+                    { translateX: pillCapsuleX },
+                    { scale: capsuleScale },
+                  ],
+                },
+              ]}
+            />
+            {NAV_MODES.map((m) => {
+              const active = navHoverMode === m.key;
+              return (
+                <TouchableOpacity
+                  key={m.key}
+                  activeOpacity={0.8}
+                  onPress={() => switchCaptureMode(m.key)}
+                  style={styles.modeTabBtn}
+                >
+                  <Text style={active ? styles.modeTextActive : styles.modeText}>
+                    {m.label}
+                  </Text>
+                </TouchableOpacity>
+              );
+            })}
+          </BlurView>
+        </View>
+
+        <TouchableOpacity
+          activeOpacity={0.75}
+          onPress={handleFlipCamera}
+          style={styles.smallGlassCircleOuter}
+        >
+          <BlurView intensity={35} tint="dark" style={styles.smallGlassCircleInner}>
+            <Animated.View style={{ transform: [{ rotate: flipSpin }] }}>
+              <Ionicons name="sync-outline" size={21} color="rgba(255,255,255,0.92)" />
+            </Animated.View>
+          </BlurView>
+        </TouchableOpacity>
+      </Animated.View>
+
+      {/* 3x3 Frosted-Glass Menu Drawer */}
+      <MenuDrawer
+        visible={drawerMode === 'menu'}
+        anim={menuDrawerAnim}
+        captureMode={captureMode}
+        aspectKey={aspectKey}
+        resolutionKey={resolutionKey}
+        videoRes={videoRes}
+        videoFps={videoFps}
+        flashMode={flashMode}
+        timerSec={timerSec}
+        evValue={evValue}
+        gridType={gridType}
+        levelEnabled={levelEnabled}
+        lowLightBoost={lowLightBoost}
+        supportsLowLight={Boolean(device.supportsLowLightBoost)}
+        hasGhost={Boolean(ghostUri)}
+        onToggleLevel={() => {
+          Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
+          setLevelEnabled((v) => !v);
+        }}
+        onToggleLowLight={() => {
+          Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
+          setLowLightBoost((v) => !v);
+        }}
+        onOpenSheet={openSubSheet}
+      />
+
+      {/* Unified Liquid Glass Sub-Sheet */}
+      <Animated.View
+        pointerEvents={isSubSheetOpen ? 'auto' : 'none'}
+        style={[
+          styles.sheetWrap,
+          {
+            opacity: subSheetAnim,
+            transform: [{ translateY: subSheetTranslateY }, { scale: subSheetScale }],
+          },
+        ]}
+      >
+        <BlurView intensity={58} tint="dark" style={styles.sheetGlass}>
+          <TouchableOpacity
+            onPress={() => {
+              Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
+              setDrawerMode('menu');
+            }}
+            style={styles.sheetBackBtn}
+          >
+            <Ionicons name="chevron-back" size={19} color="rgba(255,255,255,0.9)" />
+          </TouchableOpacity>
+
+          {lastSubSheet === 'aspect' && (
+            <>
+              <Text style={styles.sheetTitle}>ASPECT</Text>
+              <Text style={styles.sheetValue}>{aspectKey}</Text>
+              <View style={styles.sheetOptionsRow}>
+                {['4:3', '16:9', '1:1'].map((key) => (
+                  <TouchableOpacity
+                    key={key}
+                    onPress={() => selectAspect(key)}
+                    style={styles.sheetChoiceBtn}
+                  >
+                    <AspectBracketIcon label={key} active={aspectKey === key} size={36} />
+                  </TouchableOpacity>
+                ))}
+              </View>
+            </>
+          )}
+
+          {lastSubSheet === 'resolution' && (
+            <>
+              <Text style={styles.sheetTitle}>
+                {captureMode === 'video' ? 'VIDEO QUALITY' : 'RESOLUTION'}
+              </Text>
+              <Text style={styles.sheetValue}>
+                {captureMode === 'video'
+                  ? `${videoResCfg.label} · ${videoFps} FPS`
+                  : `HEIF ${resolutionKey} MP`}
+              </Text>
+
+              {captureMode === 'video' ? (
+                <View style={styles.videoQualityStack}>
+                  <View style={styles.pillOptionsRow}>
+                    {VIDEO_RES_OPTIONS.map((opt) => {
+                      const selected = videoRes === opt.key;
+                      return (
+                        <TouchableOpacity
+                          key={opt.key}
+                          onPress={() => {
+                            Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
+                            setVideoRes(opt.key);
+                          }}
+                          style={[styles.subPillBtn, selected && styles.subPillBtnActive]}
+                        >
+                          <Text style={[styles.subPillText, selected && styles.subPillTextActive]}>
+                            {opt.label}
+                          </Text>
+                        </TouchableOpacity>
+                      );
+                    })}
+                  </View>
+
+                  <View style={styles.pillOptionsRow}>
+                    {VIDEO_FPS_OPTIONS.map((fps) => {
+                      const selected = videoFps === fps;
+                      return (
+                        <TouchableOpacity
+                          key={fps}
+                          onPress={() => {
+                            Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
+                            setVideoFps(fps);
+                          }}
+                          style={[styles.subPillBtn, selected && styles.subPillBtnActive]}
+                        >
+                          <Text style={[styles.subPillText, selected && styles.subPillTextActive]}>
+                            {fps} FPS
+                          </Text>
+                        </TouchableOpacity>
+                      );
+                    })}
+                  </View>
+                </View>
+              ) : (
+                <View style={styles.pillOptionsRow}>
+                  {RESOLUTION_OPTIONS.map((opt) => {
+                    const selected = resolutionKey === opt.key;
+                    return (
+                      <TouchableOpacity
+                        key={opt.key}
+                        onPress={() => {
+                          Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
+                          setResolutionKey(opt.key);
+                        }}
+                        style={[styles.subPillBtn, selected && styles.subPillBtnActive]}
+                      >
+                        <Text style={[styles.subPillText, selected && styles.subPillTextActive]}>
+                          {opt.label}
+                        </Text>
+                      </TouchableOpacity>
+                    );
+                  })}
+                </View>
+              )}
+            </>
+          )}
+
+          {lastSubSheet === 'flash' && (
+            <>
+              <Text style={styles.sheetTitle}>
+                {captureMode === 'video' ? 'TORCH / FLASH' : 'FLASH'}
+              </Text>
+              <Text style={styles.sheetValue}>{flashMode.toUpperCase()}</Text>
+              <View style={styles.pillOptionsRow}>
+                {FLASH_OPTIONS.map((opt) => {
+                  const selected = flashMode === opt.key;
+                  return (
+                    <TouchableOpacity
+                      key={opt.key}
+                      onPress={() => {
+                        Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
+                        setFlashMode(opt.key);
+                      }}
+                      style={[styles.subPillBtn, selected && styles.subPillBtnActive]}
+                    >
+                      <Text style={[styles.subPillText, selected && styles.subPillTextActive]}>
+                        {opt.label}
+                      </Text>
+                    </TouchableOpacity>
+                  );
+                })}
+              </View>
+            </>
+          )}
+
+          {lastSubSheet === 'timer' && (
+            <>
+              <Text style={styles.sheetTitle}>TIMER</Text>
+              <Text style={styles.sheetValue}>{timerSec === 0 ? 'OFF' : `${timerSec}s`}</Text>
+              <View style={styles.pillOptionsRow}>
+                {TIMER_OPTIONS.map((opt) => {
+                  const selected = timerSec === opt.key;
+                  return (
+                    <TouchableOpacity
+                      key={opt.label}
+                      onPress={() => {
+                        Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
+                        setTimerSec(opt.key);
+                      }}
+                      style={[styles.subPillBtn, selected && styles.subPillBtnActive]}
+                    >
+                      <Text style={[styles.subPillText, selected && styles.subPillTextActive]}>
+                        {opt.label}
+                      </Text>
+                    </TouchableOpacity>
+                  );
+                })}
+              </View>
+            </>
+          )}
+
+          {lastSubSheet === 'exposure' && (
+            <>
+              <Text style={styles.sheetTitle}>EXPOSURE</Text>
+              <TouchableOpacity
+                activeOpacity={0.7}
+                onPress={() => {
+                  Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium);
+                  applyEvIndex(EV_DEFAULT_IDX);
+                }}
+              >
+                <Text style={[styles.sheetValue, evActive && { color: '#FFD60A' }]}>
+                  {formatEv(evValue)} EV
+                </Text>
+              </TouchableOpacity>
+              <GlassTickSlider
+                count={EV_STEPS.length}
+                currentIndex={evIndex}
+                defaultIndex={EV_DEFAULT_IDX}
+                majorEvery={5}
+                tickSpacing={10}
+                onChangeIndex={applyEvIndex}
+              />
+            </>
+          )}
+
+          {lastSubSheet === 'compGrid' && (
+            <>
+              <Text style={styles.sheetTitle}>COMPOSITION GRID</Text>
+              <Text style={styles.sheetValue}>
+                {GRID_OPTIONS.find((g) => g.key === gridType)?.label || '3×3'}
+              </Text>
+              <View style={styles.pillOptionsRow}>
+                {GRID_OPTIONS.map((opt) => {
+                  const selected = gridType === opt.key;
+                  return (
+                    <TouchableOpacity
+                      key={opt.key}
+                      onPress={() => {
+                        Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
+                        setGridType(opt.key);
+                      }}
+                      style={[styles.subPillBtn, selected && styles.subPillBtnActive]}
+                    >
+                      <Text style={[styles.subPillText, selected && styles.subPillTextActive]}>
+                        {opt.label}
+                      </Text>
+                    </TouchableOpacity>
+                  );
+                })}
+              </View>
+
+              {gridType === 'spiral' && (
+                <TouchableOpacity
+                  activeOpacity={0.75}
+                  onPress={() => {
+                    Haptics.selectionAsync();
+                    setSpiralFlip((f) => (f + 1) % 4);
+                  }}
+                  style={styles.secondaryActionPill}
+                >
+                  <Ionicons name="swap-horizontal-outline" size={14} color="#FFD60A" />
+                  <Text style={styles.secondaryActionText}>Flip Spiral Corner</Text>
+                </TouchableOpacity>
+              )}
+            </>
+          )}
+
+          {lastSubSheet === 'ghost' && (
+            <>
+              <Text style={styles.sheetTitle}>GHOST REFERENCE OVERLAY</Text>
+              <Text style={[styles.sheetValue, Boolean(ghostUri) && { color: '#FFD60A' }]}>
+                {ghostUri ? `${Math.round(ghostOpacity * 100)}% OPACITY` : 'NONE'}
+              </Text>
+
+              <View style={styles.pillOptionsRow}>
+                <TouchableOpacity
+                  onPress={handlePickGhostImage}
+                  style={[styles.subPillBtn, styles.subPillBtnActive]}
+                >
+                  <Text style={[styles.subPillText, styles.subPillTextActive]}>
+                    {ghostUri ? 'CHANGE PHOTO' : 'PICK REFERENCE'}
+                  </Text>
+                </TouchableOpacity>
+
+                {Boolean(ghostUri) && (
+                  <TouchableOpacity
+                    onPress={() => {
+                      Haptics.selectionAsync();
+                      setGhostUri(null);
+                    }}
+                    style={styles.subPillBtn}
+                  >
+                    <Text style={styles.subPillText}>CLEAR</Text>
+                  </TouchableOpacity>
+                )}
+              </View>
+
+              {Boolean(ghostUri) && (
+                <View style={{ width: '100%', marginTop: 14 }}>
+                  <GlassTickSlider
+                    count={GHOST_OPACITY_STEPS.length}
+                    currentIndex={ghostOpacityIdx}
+                    defaultIndex={GHOST_DEFAULT_IDX}
+                    majorEvery={3}
+                    tickSpacing={18}
+                    onChangeIndex={setGhostOpacityIdx}
+                  />
+                </View>
+              )}
+            </>
+          )}
+        </BlurView>
+      </Animated.View>
     </View>
   );
 }
 
 const styles = StyleSheet.create({
-  container: {
-    flex: 1,
-    backgroundColor: '#fff',
-    alignItems: 'center',
-    justifyContent: 'center',
+  container: { flex: 1, backgroundColor: '#000' },
+  permContainer: { flex: 1, backgroundColor: '#000', justifyContent: 'center', alignItems: 'center', padding: 24 },
+  permText: { color: 'rgba(255,255,255,0.9)', fontSize: 15, fontWeight: '400', marginBottom: 16, textAlign: 'center' },
+  permBtn: { backgroundColor: '#FFD60A', paddingHorizontal: 20, paddingVertical: 11, borderRadius: 12 },
+  permBtnText: { color: '#000', fontSize: 14, fontWeight: '500' },
+
+  translucentMaskBar: {
+    position: 'absolute',
+    left: 0,
+    right: 0,
+    height: SCREEN_H,
+    backgroundColor: 'rgba(10, 10, 12, 0.44)',
   },
+
+  gridFrame: { position: 'absolute', overflow: 'hidden', zIndex: 5 },
+  gridLineV: {
+    position: 'absolute',
+    top: 0,
+    bottom: 0,
+    width: 0.75,
+    backgroundColor: 'rgba(255, 255, 255, 0.46)',
+    shadowColor: '#000',
+    shadowOffset: { width: 0, height: 0 },
+    shadowOpacity: 0.3,
+    shadowRadius: 0.6,
+  },
+  gridLineH: {
+    position: 'absolute',
+    left: 0,
+    right: 0,
+    height: 0.75,
+    backgroundColor: 'rgba(255, 255, 255, 0.46)',
+    shadowColor: '#000',
+    shadowOffset: { width: 0, height: 0 },
+    shadowOpacity: 0.3,
+    shadowRadius: 0.6,
+  },
+
+  levelAnchor: { position: 'absolute', left: 0, right: 0, height: 0, alignItems: 'center', justifyContent: 'center', zIndex: 6 },
+  horizonRow: { flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 10 },
+  horizonSideTick: { width: 14, height: 1.1, borderRadius: 0.5 },
+  horizonCenterBar: { width: 78, height: 1.3, borderRadius: 0.6, shadowColor: '#000', shadowOffset: { width: 0, height: 0 }, shadowOpacity: 0.4, shadowRadius: 1.5 },
+  flatCrosshairWrap: { position: 'absolute', width: 34, height: 34, alignItems: 'center', justifyContent: 'center' },
+  flatCrossH: { position: 'absolute', width: 28, height: 1.4, borderRadius: 0.7 },
+  flatCrossV: { position: 'absolute', width: 1.4, height: 28, borderRadius: 0.7 },
+
+  viewfinderTouchArea: { position: 'absolute', top: 100, bottom: 262, left: 0, right: 0, zIndex: 8 },
+
+  focusReticleRoot: { position: 'absolute', width: 74, height: 74, justifyContent: 'center', alignItems: 'center', zIndex: 12 },
+  focusSquare: { width: 74, height: 74, borderWidth: 1.3, borderColor: '#FFD60A' },
+  focusTickTop: { position: 'absolute', top: 0, left: '50%', marginLeft: -0.65, width: 1.3, height: 6, backgroundColor: '#FFD60A' },
+  focusTickBottom: { position: 'absolute', bottom: 0, left: '50%', marginLeft: -0.65, width: 1.3, height: 6, backgroundColor: '#FFD60A' },
+  focusTickLeft: { position: 'absolute', left: 0, top: '50%', marginTop: -0.65, width: 6, height: 1.3, backgroundColor: '#FFD60A' },
+  focusTickRight: { position: 'absolute', right: 0, top: '50%', marginTop: -0.65, width: 6, height: 1.3, backgroundColor: '#FFD60A' },
+  sunSliderTrack: { position: 'absolute', width: 24, height: 120, overflow: 'hidden', justifyContent: 'center', alignItems: 'center' },
+  sunLineSegment: { position: 'absolute', width: 1.1, height: 120, backgroundColor: '#FFD60A' },
+
+  aeAfLockWrap: { position: 'absolute', top: 104, left: 0, right: 0, alignItems: 'center', zIndex: 22 },
+  aeAfLockPill: { backgroundColor: '#FFD60A', paddingHorizontal: 10, paddingVertical: 3, borderRadius: 5 },
+  aeAfLockText: { color: '#000000', fontSize: 11, fontWeight: '600', letterSpacing: 0.7 },
+
+  countdownOverlay: { ...StyleSheet.absoluteFillObject, justifyContent: 'center', alignItems: 'center', zIndex: 28 },
+  countdownNumber: { color: '#FFFFFF', fontSize: 108, fontWeight: '200', fontVariant: ['tabular-nums'], textShadowColor: 'rgba(0,0,0,0.45)', textShadowRadius: 16 },
+
+  topBar: { position: 'absolute', top: 64, left: 0, right: 0, height: 32, alignItems: 'center', justifyContent: 'center', zIndex: 20 },
+  recPill: { flexDirection: 'row', alignItems: 'center', gap: 6, backgroundColor: '#FF3B30', paddingHorizontal: 12, paddingVertical: 4, borderRadius: 14 },
+  recDot: { width: 6, height: 6, borderRadius: 3, backgroundColor: '#FFFFFF' },
+  recTimeText: { color: '#FFFFFF', fontSize: 13, fontWeight: '500', fontVariant: ['tabular-nums'], letterSpacing: 0.6 },
+  topLeftMpBtn: { position: 'absolute', left: 16, paddingVertical: 4, paddingHorizontal: 6 },
+  topLeftVideoRow: { position: 'absolute', left: 14, flexDirection: 'row', alignItems: 'center' },
+  topVideoChip: { paddingVertical: 4, paddingHorizontal: 5 },
+  topVideoDot: { color: 'rgba(255,255,255,0.45)', fontSize: 12, fontWeight: '400' },
+  topMpText: { color: 'rgba(255,255,255,0.85)', fontSize: 11.5, fontWeight: '500', fontVariant: ['tabular-nums'], letterSpacing: 0.4 },
+  topIndicators: { flexDirection: 'row', alignItems: 'center', gap: 16 },
+  topIconHit: { flexDirection: 'row', alignItems: 'center', paddingHorizontal: 3, paddingVertical: 3 },
+  topMiniA: { color: 'rgba(255,255,255,0.88)', fontSize: 8, fontWeight: '600', marginLeft: 1, marginTop: 6 },
+  topMiniSec: { color: '#FFD60A', fontSize: 10, fontWeight: '500', fontVariant: ['tabular-nums'], marginLeft: 3 },
+  evTopText: { color: 'rgba(255,255,255,0.9)', fontSize: 11.5, fontWeight: '400', fontVariant: ['tabular-nums'], lineHeight: 12 },
+  evSubText: { color: 'rgba(255,255,255,0.68)', fontSize: 7.5, fontWeight: '400', letterSpacing: 0.7, lineHeight: 9 },
+  clearGlassWrap: { position: 'absolute', right: 14, borderRadius: 14, overflow: 'hidden' },
+  clearPill: { flexDirection: 'row', alignItems: 'center', gap: 3, paddingHorizontal: 9, paddingVertical: 4, backgroundColor: 'rgba(20, 20, 22, 0.35)', borderRadius: 14 },
+  clearPillText: { color: 'rgba(255,255,255,0.9)', fontSize: 11, fontWeight: '400', letterSpacing: 0.2 },
+
+  targetBox: { position: 'absolute', left: 0, top: 0, borderWidth: 1.8, borderRadius: 15, justifyContent: 'center', alignItems: 'center', zIndex: 10 },
+  levelContainer: { width: '100%', alignItems: 'center', justifyContent: 'center' },
+  levelLine: { width: '112%', height: 1.2, opacity: 0.9 },
+  levelCrosshair: { position: 'absolute', width: 1.5, height: 12, opacity: 0.9 },
+  subjectPill: { position: 'absolute', bottom: -36, flexDirection: 'row', alignItems: 'center', paddingHorizontal: 12, paddingVertical: 5, borderRadius: 16, overflow: 'hidden', backgroundColor: 'rgba(20, 20, 22, 0.35)', maxWidth: 240 },
+  subjectText: { color: 'rgba(255,255,255,0.92)', fontSize: 12, fontWeight: '400', letterSpacing: 0.1 },
+  divider: { color: 'rgba(255,255,255,0.32)', marginHorizontal: 7 },
+  arrowText: { fontSize: 13.5, fontWeight: '500' },
+
+  tipFloatingWrap: { position: 'absolute', bottom: 0, alignSelf: 'center', borderRadius: 16, overflow: 'hidden', zIndex: 15 },
+  tipPill: { paddingHorizontal: 13, paddingVertical: 5, borderRadius: 16, backgroundColor: 'rgba(20, 20, 22, 0.32)' },
+  tipPillText: { color: 'rgba(255,255,255,0.9)', fontSize: 12, fontWeight: '400', letterSpacing: 0.15 },
+
+  arcOverlay: { position: 'absolute', bottom: 72 - DIAL_RADIUS, left: (SCREEN_W - DIAL_RADIUS * 2) / 2, width: DIAL_RADIUS * 2, height: DIAL_RADIUS * 2, borderRadius: DIAL_RADIUS, overflow: 'hidden', zIndex: 16 },
+  arcGlassCircle: { flex: 1, alignItems: 'center', borderRadius: DIAL_RADIUS, backgroundColor: 'rgba(24, 24, 26, 0.28)', borderWidth: 0.6, borderColor: 'rgba(255,255,255,0.12)' },
+  arcNeedleTriangle: { position: 'absolute', top: 5, width: 0, height: 0, borderLeftWidth: 3.5, borderRightWidth: 3.5, borderTopWidth: 7.5, borderLeftColor: 'transparent', borderRightColor: 'transparent', borderTopColor: '#FFD60A', zIndex: 20 },
+  arcCenterReadout: { position: 'absolute', top: 38, alignItems: 'center', zIndex: 20 },
+  arcReadoutZoom: { color: '#FFD60A', fontSize: 16, fontWeight: '400', fontVariant: ['tabular-nums'], letterSpacing: -0.2 },
+  arcReadoutMm: { color: 'rgba(255,255,255,0.6)', fontSize: 9.5, fontWeight: '400', fontVariant: ['tabular-nums'], letterSpacing: 0.7, marginTop: 1 },
+  arcWheelSpinner: { position: 'absolute', width: DIAL_RADIUS * 2, height: DIAL_RADIUS * 2 },
+  arcTickArm: { position: 'absolute', top: 0, left: DIAL_RADIUS - 26, width: 52, height: DIAL_RADIUS * 2, alignItems: 'center' },
+  arcTickBar: { marginTop: 15, width: 0.9, height: 10, backgroundColor: 'rgba(255,255,255,0.38)' },
+  arcTickBarMajor: { marginTop: 13, width: 1.4, height: 15, backgroundColor: 'rgba(255,255,255,0.92)' },
+  arcTickLabel: { color: 'rgba(255,255,255,0.88)', fontSize: 13.5, fontWeight: '300', fontVariant: ['tabular-nums'], marginTop: 9 },
+  arcTickMm: { color: 'rgba(255,255,255,0.48)', fontSize: 9, fontWeight: '400', fontVariant: ['tabular-nums'], letterSpacing: 0.5, marginTop: 1 },
+
+  zoomRowWrap: { position: 'absolute', bottom: 0, left: 0, right: 0, alignItems: 'center', zIndex: 25 },
+  zoomButtonsRow: { flexDirection: 'row', alignItems: 'center', gap: 10, position: 'relative' },
+  zoomSlidingBubbleWrap: { position: 'absolute', left: 1, top: 1, width: 36, height: 36, borderRadius: 18, overflow: 'hidden' },
+  zoomActiveBubble: { flex: 1, backgroundColor: 'rgba(28, 28, 30, 0.52)' },
+  zoomTapZone: { width: 38, height: 38, justifyContent: 'center', alignItems: 'center' },
+  zoomActiveText: { color: '#FFD60A', fontSize: 12.5, fontWeight: '500', fontVariant: ['tabular-nums'], letterSpacing: -0.2 },
+  zoomInactiveText: { color: 'rgba(255,255,255,0.92)', fontSize: 12.5, fontWeight: '400', fontVariant: ['tabular-nums'], textShadowColor: 'rgba(0,0,0,0.45)', textShadowRadius: 3 },
+
+  shutterRowContainer: { position: 'absolute', bottom: 110, left: 32, right: 32, flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', zIndex: 35 },
+  glassCircleOuter: { width: 52, height: 52, borderRadius: 26, overflow: 'hidden' },
+  glassCircleInner: { flex: 1, borderRadius: 26, justifyContent: 'center', alignItems: 'center', backgroundColor: 'rgba(32, 32, 34, 0.48)', borderWidth: 0.5, borderColor: 'rgba(255,255,255,0.12)' },
+  sixDotsWrap: { gap: 3.5, alignItems: 'center', justifyContent: 'center' },
+  sixDotsRow: { flexDirection: 'row', gap: 3.5 },
+  sixDot: { width: 4, height: 4, borderRadius: 2, backgroundColor: 'rgba(255,255,255,0.92)' },
+  shutterRing: { width: 74, height: 74, borderRadius: 37, borderWidth: 2.8, borderColor: 'rgba(255,255,255,0.92)', backgroundColor: 'rgba(0,0,0,0.12)', justifyContent: 'center', alignItems: 'center' },
+
+  bottomBar: { position: 'absolute', bottom: 34, left: 20, right: 20, height: 48, alignItems: 'center', justifyContent: 'center', zIndex: 25 },
+  thumbCircle: { position: 'absolute', left: 0, width: 46, height: 46, borderRadius: 23, overflow: 'hidden', borderWidth: 0.6, borderColor: 'rgba(255,255,255,0.16)', backgroundColor: 'rgba(24,24,26,0.58)' },
+  thumbMediaWrap: { flex: 1 },
+  thumbImg: { width: '100%', height: '100%' },
+  thumbVideoBadge: { position: 'absolute', bottom: 3, right: 3, width: 18, height: 18, borderRadius: 9, backgroundColor: 'rgba(0,0,0,0.6)', justifyContent: 'center', alignItems: 'center' },
+  thumbEmpty: { flex: 1 },
+
+  modePillOuter: { borderRadius: 24, overflow: 'hidden' },
+  modePillGlass: { width: NAV_ITEM_W * 2 + 8, height: 44, paddingHorizontal: 4, flexDirection: 'row', alignItems: 'center', borderRadius: 24, backgroundColor: 'rgba(38, 38, 42, 0.36)', borderWidth: 0.65, borderColor: 'rgba(255,255,255,0.18)' },
+  modeActiveBubbleSlide: { position: 'absolute', left: 4, top: 3, width: NAV_ITEM_W, height: 36, borderRadius: 18, backgroundColor: 'rgba(255,255,255,0.15)', borderWidth: 0.65, borderColor: 'rgba(255,255,255,0.32)' },
+  modeTabBtn: { width: NAV_ITEM_W, height: 36, justifyContent: 'center', alignItems: 'center' },
+  modeText: { color: 'rgba(255,255,255,0.78)', fontSize: 12, fontWeight: '400', letterSpacing: 0.9 },
+  modeTextActive: { color: '#FFD60A', fontSize: 12, fontWeight: '500', letterSpacing: 0.9 },
+
+  smallGlassCircleOuter: { position: 'absolute', right: 0, width: 46, height: 46, borderRadius: 23, overflow: 'hidden' },
+  smallGlassCircleInner: { flex: 1, borderRadius: 23, justifyContent: 'center', alignItems: 'center', backgroundColor: 'rgba(32, 32, 34, 0.48)', borderWidth: 0.5, borderColor: 'rgba(255,255,255,0.12)' },
+
+  drawerWrap: { position: 'absolute', bottom: 24, left: 12, right: 12, borderRadius: 36, overflow: 'hidden', zIndex: 40 },
+  gridDrawerGlass: { paddingTop: 12, paddingBottom: 18, paddingHorizontal: 18, borderRadius: 36, backgroundColor: 'rgba(24, 24, 26, 0.42)', borderWidth: 0.6, borderColor: 'rgba(255,255,255,0.16)' },
+  drawerHandle: { width: 34, height: 3.5, borderRadius: 2, backgroundColor: 'rgba(255,255,255,0.38)', alignSelf: 'center', marginBottom: 18 },
+  gridRow: { flexDirection: 'row', justifyContent: 'space-between', marginBottom: 16 },
+  gridItem: { width: '31%', alignItems: 'center' },
+  menuIconCircle: { width: 58, height: 58, borderRadius: 29, backgroundColor: 'rgba(18, 18, 20, 0.44)', justifyContent: 'center', alignItems: 'center', marginBottom: 6 },
+  menuIconCircleActive: { backgroundColor: 'rgba(255, 214, 10, 0.16)', borderWidth: 0.8, borderColor: 'rgba(255, 214, 10, 0.6)' },
+  miniBadgeA: { position: 'absolute', bottom: 11, right: 13, color: '#FFD60A', fontSize: 9, fontWeight: '600' },
+  menuLabel: { color: 'rgba(255,255,255,0.82)', fontSize: 9.5, fontWeight: '400', letterSpacing: 0.75, textAlign: 'center' },
+  menuLabelActive: { color: '#FFD60A', fontWeight: '500' },
+  plusMinusIcon: { color: 'rgba(255,255,255,0.92)', fontSize: 24, fontWeight: '300' },
+  heifTop: { color: 'rgba(255,255,255,0.92)', fontSize: 11, fontWeight: '500', letterSpacing: 0.5 },
+  heifSub: { color: 'rgba(255,255,255,0.8)', fontSize: 10.5, fontWeight: '400', fontVariant: ['tabular-nums'] },
+
+  sheetWrap: { position: 'absolute', bottom: 18, left: 12, right: 12, borderRadius: 34, overflow: 'hidden', zIndex: 40 },
+  sheetGlass: { paddingTop: 18, paddingBottom: 24, paddingHorizontal: 22, alignItems: 'center', borderRadius: 34, backgroundColor: 'rgba(24, 24, 26, 0.48)', borderWidth: 0.6, borderColor: 'rgba(255,255,255,0.16)' },
+  sheetBackBtn: { position: 'absolute', top: 18, left: 18, width: 36, height: 36, borderRadius: 18, backgroundColor: 'rgba(42, 42, 46, 0.72)', justifyContent: 'center', alignItems: 'center', zIndex: 10 },
+  sheetTitle: { color: 'rgba(255,255,255,0.68)', fontSize: 10.5, fontWeight: '500', letterSpacing: 1.2 },
+  sheetValue: { color: '#FFFFFF', fontSize: 23, fontWeight: '400', fontVariant: ['tabular-nums'], letterSpacing: -0.2, marginTop: 5, marginBottom: 16 },
+  sheetOptionsRow: { width: '100%', flexDirection: 'row', justifyContent: 'space-around', alignItems: 'center' },
+  sheetChoiceBtn: { paddingHorizontal: 14, paddingVertical: 8 },
+  videoQualityStack: { width: '100%', alignItems: 'center', gap: 12 },
+  pillOptionsRow: { flexDirection: 'row', justifyContent: 'center', alignItems: 'center', gap: 10, flexWrap: 'wrap' },
+  subPillBtn: { paddingHorizontal: 15, paddingVertical: 8, borderRadius: 18, backgroundColor: 'rgba(255,255,255,0.07)', borderWidth: 0.6, borderColor: 'rgba(255,255,255,0.14)' },
+  subPillBtnActive: { backgroundColor: 'rgba(255,214,10,0.14)', borderColor: 'rgba(255,214,10,0.75)' },
+  subPillText: { color: 'rgba(255,255,255,0.88)', fontSize: 12, fontWeight: '400', fontVariant: ['tabular-nums'], letterSpacing: 0.5 },
+  subPillTextActive: { color: '#FFD60A', fontWeight: '500' },
+
+  secondaryActionPill: { marginTop: 14, flexDirection: 'row', alignItems: 'center', gap: 6, paddingHorizontal: 14, paddingVertical: 7, borderRadius: 16, backgroundColor: 'rgba(255,255,255,0.07)', borderWidth: 0.5, borderColor: 'rgba(255,255,255,0.14)' },
+  secondaryActionText: { color: 'rgba(255,255,255,0.88)', fontSize: 11.5, fontWeight: '400', letterSpacing: 0.3 },
+
+  tickSliderContainer: { width: '100%', height: 44, justifyContent: 'center', alignItems: 'center' },
+  tickSliderNeedle: { position: 'absolute', top: 2, width: 2, height: 28, borderRadius: 1, backgroundColor: '#FFD60A', zIndex: 10 },
+  tickSliderViewport: { width: '100%', height: 36, overflow: 'hidden', justifyContent: 'center' },
+  tickSliderTrack: { position: 'absolute', left: '50%', flexDirection: 'row', alignItems: 'center' },
+  tickSliderSlot: { alignItems: 'center', justifyContent: 'center', height: 34 },
+  tickSliderBar: { width: 1.1, height: 12, backgroundColor: 'rgba(255,255,255,0.42)', borderRadius: 0.5 },
+  tickSliderBarMajor: { width: 1.5, height: 20, backgroundColor: 'rgba(255,255,255,0.88)' },
+  tickSliderBarActive: { backgroundColor: '#FFD60A' },
+  tickSliderDefaultDot: { position: 'absolute', bottom: 0, width: 3.5, height: 3.5, borderRadius: 2, backgroundColor: 'rgba(255,255,255,0.75)' },
 });

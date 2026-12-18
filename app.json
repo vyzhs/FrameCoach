@@ -1,24 +1,42 @@
 {
   "expo": {
     "name": "FramedCoach",
-    "slug": "FramedCoach",
+    "slug": "framedcoach",
     "version": "1.0.0",
     "orientation": "portrait",
-    "icon": "./assets/icon.png",
-    "userInterfaceStyle": "light",
+    "userInterfaceStyle": "dark",
     "ios": {
-      "supportsTablet": true
-    },
-    "android": {
-      "adaptiveIcon": {
-        "backgroundColor": "#E6F4FE",
-        "foregroundImage": "./assets/android-icon-foreground.png",
-        "backgroundImage": "./assets/android-icon-background.png",
-        "monochromeImage": "./assets/android-icon-monochrome.png"
+      "bundleIdentifier": "com.harshil.framedcoach",
+      "supportsTablet": false,
+      "infoPlist": {
+        "NSCameraUsageDescription": "FramedCoach needs camera access for live AI framing and capture.",
+        "NSMicrophoneUsageDescription": "FramedCoach needs microphone access to record audio in videos.",
+        "NSPhotoLibraryUsageDescription": "FramedCoach needs photo library access to load ghost reference overlays.",
+        "NSPhotoLibraryAddUsageDescription": "FramedCoach needs permission to save photos and videos to your gallery."
       }
     },
-    "web": {
-      "favicon": "./assets/favicon.png"
-    }
+    "plugins": [
+      [
+        "react-native-vision-camera",
+        {
+          "cameraPermissionText": "FramedCoach needs camera access for live AI framing and capture.",
+          "enableMicrophonePermission": true,
+          "microphonePermissionText": "FramedCoach needs microphone access to record audio in videos."
+        }
+      ],
+      [
+        "expo-media-library",
+        {
+          "photosPermission": "FramedCoach needs photo library access to save your shots.",
+          "savePhotosPermission": "FramedCoach needs permission to save photos and videos to your gallery."
+        }
+      ],
+      [
+        "expo-image-picker",
+        {
+          "photosPermission": "FramedCoach needs photo library access to pick ghost reference overlays."
+        }
+      ]
+    ]
   }
 }
