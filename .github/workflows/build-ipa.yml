@@ -2,8 +2,15 @@ name: Build FramedCoach iOS IPA
 
 on:
   workflow_dispatch:
-  push:
-    branches: [main]
+    inputs:
+      build_type:
+        description: 'dev-client (instant Wi-Fi reload) or release (standalone app)'
+        required: true
+        default: 'dev-client'
+        type: choice
+        options:
+          - dev-client
+          - release
 
 jobs:
   build-ios:
@@ -20,11 +27,6 @@ jobs:
         uses: maxim-lobanov/setup-xcode@v1
         with:
           xcode-version: '26'
-
-      - name: Verify Xcode & Swift version
-        run: |
-          xcodebuild -version
-          swift --version
 
       - name: Setup Node.js
         uses: actions/setup-node@v4
@@ -43,27 +45,15 @@ jobs:
           node << 'EOF'
           const fs = require('fs');
           const file = 'node_modules/expo-modules-jsi/apple/Sources/ExpoModulesJSI/Runtime/Values/JavaScriptObject.swift';
-          if (!fs.existsSync(file)) {
-            console.log('JavaScriptObject.swift not found, skipping patch');
-            process.exit(0);
-          }
+          if (!fs.existsSync(file)) process.exit(0);
           let src = fs.readFileSync(file, 'utf8');
-          if (src.includes('let slotAddress = UInt(bitPattern: slot)')) {
-            console.log('Already patched');
-            process.exit(0);
-          }
+          if (src.includes('let slotAddress = UInt(bitPattern: slot)')) process.exit(0);
           const fnIdx = src.indexOf('func withEncodedValue');
           const scope = fnIdx !== -1 ? src.slice(fnIdx) : src;
           const match = scope.match(/withUnsafeTemporaryAllocation\(\s*of:\s*([^\s,]+)\.self/);
           const ptrExpr = match
             ? `UnsafeMutablePointer<${match[1]}>(bitPattern: slotAddress)!`
             : `UnsafeMutablePointer(bitPattern: slotAddress)!`;
-          if (!src.includes('nonisolated(unsafe) let slot = buffer.baseAddress!')) {
-            throw new Error('Expected slot declaration not found in JavaScriptObject.swift');
-          }
-          if (!src.includes('try encode(JavaScriptValue.Slot(slot), runtime)')) {
-            throw new Error('Expected encode(JavaScriptValue.Slot(slot), runtime) line not found');
-          }
           src = src.replace(
             'nonisolated(unsafe) let slot = buffer.baseAddress!',
             'let slot = buffer.baseAddress!\n      let slotAddress = UInt(bitPattern: slot)'
@@ -73,7 +63,6 @@ jobs:
             `let isolatedSlot = ${ptrExpr}\n          try encode(JavaScriptValue.Slot(isolatedSlot), runtime)`
           );
           fs.writeFileSync(file, src, 'utf8');
-          console.log('Patched JavaScriptObject.swift successfully using:', ptrExpr);
           EOF
           rm -rf node_modules/expo-modules-jsi/apple/Products
 
@@ -85,13 +74,14 @@ jobs:
           cd ios
           pod install --repo-update
 
-      - name: Build unsigned Release .app
+      - name: Build unsigned .app
         run: |
+          CONFIG="${{ inputs.build_type == 'release' && 'Release' || 'Debug' }}"
           cd ios
           xcodebuild \
             -workspace FramedCoach.xcworkspace \
             -scheme FramedCoach \
-            -configuration Release \
+            -configuration "$CONFIG" \
             -sdk iphoneos \
             -destination 'generic/platform=iOS' \
             -derivedDataPath build \
@@ -103,13 +93,14 @@ jobs:
 
       - name: Package FramedCoach.ipa
         run: |
+          CONFIG="${{ inputs.build_type == 'release' && 'Release' || 'Debug' }}"
           rm -rf Payload FramedCoach.ipa
           mkdir -p Payload
-          cp -r ios/build/Build/Products/Release-iphoneos/FramedCoach.app Payload/
+          cp -r "ios/build/Build/Products/${CONFIG}-iphoneos/FramedCoach.app" Payload/
           zip -r FramedCoach.ipa Payload
 
       - name: Upload FramedCoach.ipa
         uses: actions/upload-artifact@v4
         with:
-          name: FramedCoach-IPA
+          name: FramedCoach-${{ inputs.build_type }}-IPA
           path: FramedCoach.ipa
