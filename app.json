@@ -17,14 +17,6 @@
     },
     "plugins": [
       [
-        "react-native-vision-camera",
-        {
-          "cameraPermissionText": "FramedCoach needs camera access for live AI framing and capture.",
-          "enableMicrophonePermission": true,
-          "microphonePermissionText": "FramedCoach needs microphone access to record audio in videos."
-        }
-      ],
-      [
         "expo-media-library",
         {
           "photosPermission": "FramedCoach needs photo library access to save your shots.",
