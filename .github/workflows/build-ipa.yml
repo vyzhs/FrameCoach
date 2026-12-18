@@ -9,6 +9,7 @@ jobs:
   build-ios:
     runs-on: macos-15-intel
     env:
+      CI: "1"
       EXPO_PUBLIC_GEMINI_API_KEY: ${{ secrets.EXPO_PUBLIC_GEMINI_API_KEY }}
 
     steps:
@@ -18,13 +19,16 @@ jobs:
       - name: Setup Node.js
         uses: actions/setup-node@v4
         with:
-          node-version: 20
+          node-version: 22
 
       - name: Install dependencies
-        run: npm install
+        run: |
+          rm -rf node_modules
+          npm install --no-audit --no-fund --legacy-peer-deps
+          ls -la node_modules/react-native-vision-camera/lib || true
 
       - name: Generate native iOS project
-        run: npx expo prebuild --platform ios --clean --non-interactive
+        run: npx expo prebuild --platform ios --clean
 
       - name: Install CocoaPods
         run: cd ios && pod install
