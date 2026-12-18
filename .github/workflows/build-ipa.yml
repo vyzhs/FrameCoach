@@ -31,12 +31,51 @@ jobs:
         with:
           node-version: 22
 
-      - name: Install dependencies (VisionCamera v4 - No Nitro)
+      - name: Install dependencies (VisionCamera v4.7.3 - No Nitro)
         run: |
           rm -rf node_modules
           npm install --no-audit --no-fund --legacy-peer-deps
           npm uninstall --no-save react-native-nitro-modules react-native-nitro-image || true
-          npm install --no-save --no-audit --no-fund --legacy-peer-deps react-native-vision-camera@4.6.4
+          npm install --no-save --no-audit --no-fund --legacy-peer-deps react-native-vision-camera@4.7.3
+
+      - name: Patch ExpoModulesJSI for Xcode 26.3 (expo/expo#52754)
+        run: |
+          node << 'EOF'
+          const fs = require('fs');
+          const file = 'node_modules/expo-modules-jsi/apple/Sources/ExpoModulesJSI/Runtime/Values/JavaScriptObject.swift';
+          if (!fs.existsSync(file)) {
+            console.log('JavaScriptObject.swift not found, skipping patch');
+            process.exit(0);
+          }
+          let src = fs.readFileSync(file, 'utf8');
+          if (src.includes('let slotAddress = UInt(bitPattern: slot)')) {
+            console.log('Already patched');
+            process.exit(0);
+          }
+          const fnIdx = src.indexOf('func withEncodedValue');
+          const scope = fnIdx !== -1 ? src.slice(fnIdx) : src;
+          const match = scope.match(/withUnsafeTemporaryAllocation\(\s*of:\s*([^\s,]+)\.self/);
+          const ptrExpr = match
+            ? `UnsafeMutablePointer<${match[1]}>(bitPattern: slotAddress)!`
+            : `UnsafeMutablePointer(bitPattern: slotAddress)!`;
+          if (!src.includes('nonisolated(unsafe) let slot = buffer.baseAddress!')) {
+            throw new Error('Expected slot declaration not found in JavaScriptObject.swift');
+          }
+          if (!src.includes('try encode(JavaScriptValue.Slot(slot), runtime)')) {
+            throw new Error('Expected encode(JavaScriptValue.Slot(slot), runtime) line not found');
+          }
+          src = src.replace(
+            'nonisolated(unsafe) let slot = buffer.baseAddress!',
+            'let slot = buffer.baseAddress!\n      let slotAddress = UInt(bitPattern: slot)'
+          );
+          src = src.replace(
+            'try encode(JavaScriptValue.Slot(slot), runtime)',
+            `let isolatedSlot = ${ptrExpr}\n          try encode(JavaScriptValue.Slot(isolatedSlot), runtime)`
+          );
+          fs.writeFileSync(file, src, 'utf8');
+          console.log('Patched JavaScriptObject.swift successfully using:', ptrExpr);
+          EOF
+          rm -rf node_modules/expo-modules-jsi/apple/Products
 
       - name: Generate native iOS project
         run: npx expo prebuild --platform ios --clean
@@ -54,14 +93,17 @@ jobs:
             -scheme FramedCoach \
             -configuration Release \
             -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
             -derivedDataPath build \
             CODE_SIGNING_ALLOWED=NO \
             CODE_SIGNING_REQUIRED=NO \
             CODE_SIGN_IDENTITY="" \
+            EXPANDED_CODE_SIGN_IDENTITY="" \
             build
 
       - name: Package FramedCoach.ipa
         run: |
+          rm -rf Payload FramedCoach.ipa
           mkdir -p Payload
           cp -r ios/build/Build/Products/Release-iphoneos/FramedCoach.app Payload/
           zip -r FramedCoach.ipa Payload
