@@ -25,13 +25,16 @@ jobs:
         run: |
           rm -rf node_modules
           npm install --no-audit --no-fund --legacy-peer-deps
+          npm install --no-save --no-audit --no-fund --legacy-peer-deps react-native-nitro-modules react-native-nitro-image
           ls -la node_modules/react-native-vision-camera/lib || true
 
       - name: Generate native iOS project
         run: npx expo prebuild --platform ios --clean
 
       - name: Install CocoaPods
-        run: cd ios && pod install
+        run: |
+          cd ios
+          pod install --repo-update
 
       - name: Build unsigned Release .app
         run: |
