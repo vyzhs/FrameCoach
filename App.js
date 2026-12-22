@@ -6,6 +6,7 @@ import {
   AppState,
   Dimensions,
   Easing,
+  FlatList,
   Image,
   Modal,
   PanResponder,
@@ -34,6 +35,17 @@ import * as MediaLibrary from 'expo-media-library';
 import * as Haptics from 'expo-haptics';
 import { analyzeFrame } from './geminiService';
 
+// Load expo-video only when the native ExpoVideo module is compiled into the IPA
+let ExpoVideo = null;
+try {
+  const { requireOptionalNativeModule } = require('expo-modules-core');
+  if (requireOptionalNativeModule('ExpoVideo')) {
+    ExpoVideo = require('expo-video');
+  }
+} catch {
+  ExpoVideo = null;
+}
+
 const { width: SCREEN_W, height: SCREEN_H } = Dimensions.get('window');
 
 const BASE_FOCAL_RATIO = 0.82;
@@ -54,7 +66,7 @@ const VIDEO_RES_OPTIONS = [
   { key: '2160p', label: '4K', badge: '4K', dims: { width: 3840, height: 2160 } },
 ];
 
-const VIDEO_FPS_OPTIONS = [30, 60, 120];
+const VIDEO_FPS_OPTIONS = [24, 30, 60];
 
 const FLASH_OPTIONS = [
   { key: 'auto', label: 'AUTO' },
@@ -139,7 +151,7 @@ const DIAL_TICKS = buildDialTicks();
 
 function ensureFileUri(path) {
   if (!path) return '';
-  return path.startsWith('file://') ? path : `file://${path}`;
+  return path.startsWith('file://') || path.startsWith('ph://') ? path : `file://${path}`;
 }
 
 function getOrientedImageSize(uri, fallbackW, fallbackH) {
@@ -150,7 +162,6 @@ function getOrientedImageSize(uri, fallbackW, fallbackH) {
         if (width > 0 && height > 0) {
           resolve({ width, height });
         } else {
-          // VisionCamera iOS sensors report landscape buffer dims for portrait shots
           const w = fallbackW > fallbackH ? fallbackH : fallbackW;
           const h = fallbackW > fallbackH ? fallbackW : fallbackH;
           resolve({ width: w, height: h });
@@ -575,14 +586,15 @@ const MenuDrawer = memo(function MenuDrawer({
   gridType,
   levelEnabled,
   lowLightBoost,
-  supportsLowLight,
   hasGhost,
   coachMode,
   autoShoot,
+  fullBleed,
   onToggleLevel,
   onToggleLowLight,
   onToggleCoachMode,
   onToggleAutoShoot,
+  onToggleFullBleed,
   onOpenSheet,
 }) {
   const translateY = anim.interpolate({ inputRange: [0, 1], outputRange: [80, 0] });
@@ -594,7 +606,7 @@ const MenuDrawer = memo(function MenuDrawer({
   const timerActive = timerSec > 0;
   const gridLabel = GRID_OPTIONS.find((g) => g.key === gridType)?.label || '3×3';
   const videoResBadge = videoRes === '2160p' ? '4K' : 'HD';
-  const isCustomVideo = videoRes === '2160p' || videoFps === 120;
+  const isCustomVideo = videoRes === '2160p' || videoFps === 24;
 
   return (
     <Animated.View
@@ -604,7 +616,7 @@ const MenuDrawer = memo(function MenuDrawer({
       <BlurView intensity={58} tint="dark" style={styles.gridDrawerGlass}>
         <View style={styles.drawerHandle} />
 
-        {/* AI Coach & Auto-Shoot Quick Strip */}
+        {/* Quick Strip: AI Coach, Auto-Shoot, Glass / True FOV */}
         <View style={styles.aiStripRow}>
           <TouchableOpacity
             activeOpacity={0.75}
@@ -613,11 +625,11 @@ const MenuDrawer = memo(function MenuDrawer({
           >
             <Ionicons
               name={coachMode === 'pro' ? 'sparkles' : 'flash-outline'}
-              size={13}
+              size={12}
               color={coachMode === 'pro' ? '#FFD60A' : 'rgba(255,255,255,0.85)'}
             />
             <Text style={[styles.aiStripText, coachMode === 'pro' && styles.aiStripTextActive]}>
-              {coachMode === 'pro' ? 'COACH: PRO' : 'COACH: FAST'}
+              {coachMode === 'pro' ? 'PRO AI' : 'FAST AI'}
             </Text>
           </TouchableOpacity>
 
@@ -629,14 +641,29 @@ const MenuDrawer = memo(function MenuDrawer({
             >
               <Ionicons
                 name={autoShoot ? 'checkmark-circle' : 'radio-button-off-outline'}
-                size={13}
+                size={12}
                 color={autoShoot ? '#30D158' : 'rgba(255,255,255,0.85)'}
               />
               <Text style={[styles.aiStripText, autoShoot && { color: '#30D158' }]}>
-                {autoShoot ? 'AUTO-SHOOT ON' : 'AUTO-SHOOT OFF'}
+                {autoShoot ? 'AUTO ON' : 'AUTO OFF'}
               </Text>
             </TouchableOpacity>
           )}
+
+          <TouchableOpacity
+            activeOpacity={0.75}
+            onPress={onToggleFullBleed}
+            style={[styles.aiStripChip, !fullBleed && styles.aiStripChipActive]}
+          >
+            <Ionicons
+              name={fullBleed ? 'expand-outline' : 'crop-outline'}
+              size={12}
+              color={!fullBleed ? '#FFD60A' : 'rgba(255,255,255,0.85)'}
+            />
+            <Text style={[styles.aiStripText, !fullBleed && styles.aiStripTextActive]}>
+              {fullBleed ? 'GLASS VIEW' : 'TRUE FOV'}
+            </Text>
+          </TouchableOpacity>
         </View>
 
         {isVideo ? (
@@ -768,18 +795,8 @@ const MenuDrawer = memo(function MenuDrawer({
                 </Text>
               </TouchableOpacity>
 
-              <TouchableOpacity
-                style={styles.gridItem}
-                onPress={onToggleLowLight}
-                disabled={!supportsLowLight}
-              >
-                <View
-                  style={[
-                    styles.menuIconCircle,
-                    lowLightBoost && styles.menuIconCircleActive,
-                    !supportsLowLight && { opacity: 0.4 },
-                  ]}
-                >
+              <TouchableOpacity style={styles.gridItem} onPress={onToggleLowLight}>
+                <View style={[styles.menuIconCircle, lowLightBoost && styles.menuIconCircleActive]}>
                   <Ionicons
                     name={lowLightBoost ? 'moon' : 'moon-outline'}
                     size={20}
@@ -853,6 +870,22 @@ const MenuDrawer = memo(function MenuDrawer({
   );
 });
 
+const InlineVideoPlayer = memo(function InlineVideoPlayer({ uri }) {
+  const player = ExpoVideo.useVideoPlayer(uri, (p) => {
+    p.loop = true;
+    p.play();
+  });
+
+  return (
+    <ExpoVideo.VideoView
+      player={player}
+      style={styles.reviewFullVideo}
+      contentFit="contain"
+      nativeControls={true}
+    />
+  );
+});
+
 const GalleryReviewModal = memo(function GalleryReviewModal({
   visible,
   items,
@@ -862,8 +895,22 @@ const GalleryReviewModal = memo(function GalleryReviewModal({
   onShare,
   onDelete,
 }) {
-  const current = items[activeIndex];
+  const flatListRef = useRef(null);
+  const safeIndex = Math.max(0, Math.min(activeIndex, Math.max(0, items.length - 1)));
+  const current = items[safeIndex];
+
+  useEffect(() => {
+    if (visible && flatListRef.current && items.length > 0) {
+      flatListRef.current.scrollToIndex({ index: safeIndex, animated: false });
+    }
+  }, [visible]);
+
   if (!visible || !current) return null;
+
+  const jumpToIndex = (idx) => {
+    onSelectIndex(idx);
+    flatListRef.current?.scrollToIndex({ index: idx, animated: true });
+  };
 
   return (
     <Modal visible={visible} animationType="fade" presentationStyle="fullScreen" onRequestClose={onClose}>
@@ -876,56 +923,97 @@ const GalleryReviewModal = memo(function GalleryReviewModal({
           </TouchableOpacity>
 
           <Text style={styles.reviewCounterText}>
-            {current.isVideo ? 'VIDEO' : 'PHOTO'} · {activeIndex + 1}/{items.length}
+            {current.isVideo ? 'VIDEO' : 'PHOTO'} · {safeIndex + 1}/{items.length}
           </Text>
 
           <View style={{ width: 40 }} />
         </View>
 
         <View style={styles.reviewCanvas}>
-          {current.isVideo ? (
-            <View style={styles.reviewVideoCard}>
-              <Ionicons name="videocam-outline" size={44} color="#FFD60A" />
-              <Text style={styles.reviewVideoTitle}>Video Saved to Photos</Text>
-              <Text style={styles.reviewVideoSub}>
-                Open Apple Photos for playback, or share it directly below.
-              </Text>
-            </View>
-          ) : (
-            <ScrollView
-              style={styles.reviewZoomScroll}
-              contentContainerStyle={styles.reviewZoomContent}
-              maximumZoomScale={4}
-              minimumZoomScale={1}
-              showsHorizontalScrollIndicator={false}
-              showsVerticalScrollIndicator={false}
-              centerContent
-              bouncesZoom
-            >
-              <Image
-                source={{ uri: current.uri }}
-                style={styles.reviewFullImage}
-                resizeMode="contain"
-              />
-            </ScrollView>
-          )}
+          <FlatList
+            ref={flatListRef}
+            data={items}
+            horizontal
+            pagingEnabled
+            showsHorizontalScrollIndicator={false}
+            keyExtractor={(item, idx) => `${item.assetId || item.uri}-${idx}`}
+            getItemLayout={(_, index) => ({ length: SCREEN_W, offset: SCREEN_W * index, index })}
+            initialScrollIndex={safeIndex}
+            onMomentumScrollEnd={(e) => {
+              const nextIdx = Math.round(e.nativeEvent.contentOffset.x / SCREEN_W);
+              if (nextIdx >= 0 && nextIdx < items.length && nextIdx !== safeIndex) {
+                Haptics.selectionAsync();
+                onSelectIndex(nextIdx);
+              }
+            }}
+            renderItem={({ item, index }) => {
+              const isCurrent = index === safeIndex;
+              if (item.isVideo) {
+                return (
+                  <View style={styles.reviewSlide}>
+                    {ExpoVideo && isCurrent ? (
+                      <InlineVideoPlayer uri={item.uri} />
+                    ) : (
+                      <View style={styles.reviewVideoCard}>
+                        <Ionicons name="videocam-outline" size={44} color="#FFD60A" />
+                        <Text style={styles.reviewVideoTitle}>
+                          {ExpoVideo ? 'Swipe to Play Video' : 'Rebuild IPA Once for Inline Video'}
+                        </Text>
+                        <Text style={styles.reviewVideoSub}>
+                          {ExpoVideo
+                            ? 'Video pauses automatically while swiping.'
+                            : 'expo-video is ready in JS — run 1 dev-client build on GitHub Actions to enable inline AVPlayer, or tap Share below.'}
+                        </Text>
+                      </View>
+                    )}
+                  </View>
+                );
+              }
+
+              return (
+                <View style={styles.reviewSlide}>
+                  <ScrollView
+                    style={styles.reviewZoomScroll}
+                    contentContainerStyle={styles.reviewZoomContent}
+                    maximumZoomScale={4}
+                    minimumZoomScale={1}
+                    showsHorizontalScrollIndicator={false}
+                    showsVerticalScrollIndicator={false}
+                    centerContent
+                    bouncesZoom
+                  >
+                    <Image
+                      source={{ uri: item.uri }}
+                      style={styles.reviewFullImage}
+                      resizeMode="contain"
+                    />
+                  </ScrollView>
+                </View>
+              );
+            }}
+          />
         </View>
 
         {items.length > 1 && (
           <View style={styles.reviewStripWrap}>
             <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={styles.reviewStripContent}>
               {items.map((item, idx) => {
-                const selected = idx === activeIndex;
+                const selected = idx === safeIndex;
                 return (
                   <TouchableOpacity
-                    key={`${item.uri}-${idx}`}
+                    key={`${item.assetId || item.uri}-${idx}`}
                     activeOpacity={0.8}
-                    onPress={() => onSelectIndex(idx)}
+                    onPress={() => jumpToIndex(idx)}
                     style={[styles.reviewThumbItem, selected && styles.reviewThumbItemActive]}
                   >
                     {item.isVideo ? (
                       <View style={styles.reviewThumbVideo}>
-                        <Ionicons name="videocam" size={16} color="#FFD60A" />
+                        {item.thumbUri ? (
+                          <Image source={{ uri: item.thumbUri }} style={styles.reviewThumbImg} />
+                        ) : null}
+                        <View style={styles.reviewThumbVideoBadge}>
+                          <Ionicons name="play" size={11} color="#FFD60A" />
+                        </View>
                       </View>
                     ) : (
                       <Image source={{ uri: item.uri }} style={styles.reviewThumbImg} />
@@ -943,7 +1031,7 @@ const GalleryReviewModal = memo(function GalleryReviewModal({
             <Text style={styles.reviewActionLabel}>Share</Text>
           </TouchableOpacity>
 
-          <TouchableOpacity activeOpacity={0.75} onPress={() => onDelete(current, activeIndex)} style={styles.reviewActionBtn}>
+          <TouchableOpacity activeOpacity={0.75} onPress={() => onDelete(current, safeIndex)} style={styles.reviewActionBtn}>
             <Ionicons name="trash-outline" size={22} color="#FF453A" />
             <Text style={[styles.reviewActionLabel, { color: '#FF453A' }]}>Delete</Text>
           </TouchableOpacity>
@@ -966,12 +1054,15 @@ export default function App() {
   const [captureMode, setCaptureMode] = useState('photo');
   const captureModeRef = useRef('photo');
 
+  // Full-bleed translucent iOS glass (default) vs letterboxed True 4:3 FOV
+  const [fullBleed, setFullBleed] = useState(true);
+
   // Photo Aspect & Resolution
   const [aspectKey, setAspectKey] = useState('4:3');
   const aspectKeyRef = useRef('4:3');
   const [resolutionKey, setResolutionKey] = useState('24');
 
-  // Video Resolution & FPS (default: 1080p @ 60fps)
+  // Video Resolution & FPS (24, 30, 60; default 1080p @ 60fps)
   const [videoRes, setVideoRes] = useState('1080p');
   const [videoFps, setVideoFps] = useState(60);
 
@@ -986,9 +1077,13 @@ export default function App() {
     deviceRef.current = device;
   }, [device]);
 
+  // Composition Grids, Always-On Level, Ghost Reference Overlay, Night Boost
+  const [gridType, setGridType] = useState('thirds');
+  const [spiralFlip, setSpiralFlip] = useState(0);
+  const [lowLightBoost, setLowLightBoost] = useState(false);
+
   const videoResCfg = VIDEO_RES_OPTIONS.find((r) => r.key === videoRes) || VIDEO_RES_OPTIONS[0];
 
-  // Clean format selection: Photo mode uses uncropped native aspect & zero EIS; Video mode locks 16:9 + FPS + standard stabilization
   const formatConstraints = useMemo(() => {
     if (captureMode === 'video') {
       return [
@@ -999,19 +1094,31 @@ export default function App() {
       ];
     }
     const targetPhotoRatio = aspectKey === '16:9' ? 16 / 9 : 4 / 3;
-    return [
+    const constraints = [
       { photoAspectRatio: targetPhotoRatio },
       { videoAspectRatio: targetPhotoRatio },
       { photoResolution: resolutionKey === '48' ? 'max' : { width: 4032, height: 3024 } },
+      { videoResolution: 'max' },
     ];
-  }, [captureMode, aspectKey, resolutionKey, videoResCfg, videoFps]);
+    if (lowLightBoost) {
+      constraints.push({ photoHdr: true });
+    }
+    return constraints;
+  }, [captureMode, aspectKey, resolutionKey, videoResCfg, videoFps, lowLightBoost]);
 
   const format = useCameraFormat(device, formatConstraints);
 
+  // Video: lock 24/30/60 FPS; Photo + Night Boost: slow sensor FPS to 15 for longer light integration
   const effectiveFps = useMemo(() => {
-    if (!format || captureMode !== 'video') return undefined;
-    return Math.max(format.minFps, Math.min(format.maxFps, videoFps));
-  }, [format, captureMode, videoFps]);
+    if (!format) return undefined;
+    if (captureMode === 'video') {
+      return Math.max(format.minFps, Math.min(format.maxFps, videoFps));
+    }
+    if (lowLightBoost) {
+      return Math.max(format.minFps, Math.min(format.maxFps, 15));
+    }
+    return undefined;
+  }, [format, captureMode, videoFps, lowLightBoost]);
 
   const activeStabilizationMode = useMemo(() => {
     if (captureMode !== 'video') return 'off';
@@ -1028,11 +1135,6 @@ export default function App() {
   useEffect(() => {
     minZoomFactorRef.current = ultraWideAvailable ? 0.5 : 1.0;
   }, [ultraWideAvailable]);
-
-  // Composition Grids, Always-On Level, Ghost Reference Overlay, Low-Light Boost
-  const [gridType, setGridType] = useState('thirds');
-  const [spiralFlip, setSpiralFlip] = useState(0);
-  const [lowLightBoost, setLowLightBoost] = useState(false);
 
   // AI Coach Mode ('fast' | 'pro') & Auto-Shoot when green
   const [coachMode, setCoachMode] = useState('fast');
@@ -1110,7 +1212,7 @@ export default function App() {
   const drawerModeRef = useRef('none');
   const [lastSubSheet, setLastSubSheet] = useState('aspect');
 
-  // Session Gallery & Quick-Review Modal
+  // Session + Recent Photos Library Gallery
   const [recentMedia, setRecentMedia] = useState([]);
   const [reviewOpen, setReviewOpen] = useState(false);
   const [reviewIndex, setReviewIndex] = useState(0);
@@ -1170,6 +1272,48 @@ export default function App() {
   const ghostOpacity = GHOST_OPACITY_STEPS[ghostOpacityIdx];
   const lastMedia = recentMedia[0] || null;
 
+  // Populate bottom-left thumbnail & swipeable gallery with latest Photos/Videos when permitted
+  useEffect(() => {
+    let cancelled = false;
+    const loadRecentFromLibrary = async () => {
+      if (!mediaPerm?.granted) return;
+      try {
+        const res = await MediaLibrary.getAssetsAsync({
+          first: 15,
+          mediaType: [MediaLibrary.MediaType.photo, MediaLibrary.MediaType.video],
+          sortBy: [[MediaLibrary.SortBy.creationTime, false]],
+        });
+        if (cancelled || !res?.assets?.length) return;
+        const resolved = await Promise.all(
+          res.assets.map(async (a) => {
+            let playableUri = a.uri;
+            try {
+              const info = await MediaLibrary.getAssetInfoAsync(a.id);
+              if (info?.localUri) playableUri = info.localUri;
+            } catch {
+              // Keep asset.uri fallback
+            }
+            return {
+              uri: playableUri,
+              thumbUri: a.uri,
+              isVideo: a.mediaType === MediaLibrary.MediaType.video,
+              assetId: a.id,
+            };
+          })
+        );
+        if (!cancelled) {
+          setRecentMedia((prev) => (prev.length > 0 ? prev : resolved));
+        }
+      } catch (err) {
+        console.warn('Recent library load skipped:', err.message);
+      }
+    };
+    loadRecentFromLibrary();
+    return () => {
+      cancelled = true;
+    };
+  }, [mediaPerm?.granted]);
+
   // Map display zoom (0.5x..8x) directly onto Apple's virtual multi-cam zoom factors
   const visionZoom = useMemo(() => {
     if (!device) return 1;
@@ -1187,11 +1331,12 @@ export default function App() {
     return Math.max(minZ, Math.min(maxZ, target));
   }, [device, zoomFactor]);
 
-  // Clamp EV to device hardware exposure limits
+  // Clamp EV to device hardware exposure limits (+0.8 EV auto-boost when Night Boost is ON)
   const hardwareExposure = useMemo(() => {
     if (!device) return 0;
-    return Math.max(device.minExposure, Math.min(device.maxExposure, evValue));
-  }, [device, evValue]);
+    const boostOffset = captureMode === 'photo' && lowLightBoost ? 0.8 : 0;
+    return Math.max(device.minExposure, Math.min(device.maxExposure, evValue + boostOffset));
+  }, [device, evValue, captureMode, lowLightBoost]);
 
   const effectiveAspectKey = captureMode === 'video' ? '16:9' : aspectKey;
 
@@ -1225,8 +1370,11 @@ export default function App() {
     activeFrameRef.current = activeFrame;
   }, [activeFrame]);
 
-  // Match <Camera> container to the sensor's native portrait aspect ratio so resizeMode never over-crops FOV
+  // Full-bleed gives live camera behind translucent glass bars; True FOV fits sensor strictly to screen width
   const camFrame = useMemo(() => {
+    if (fullBleed) {
+      return { left: 0, top: 0, width: SCREEN_W, height: SCREEN_H };
+    }
     const sensorAspect =
       format && format.videoWidth > 0 && format.videoHeight > 0
         ? Math.max(format.videoWidth, format.videoHeight) /
@@ -1240,7 +1388,7 @@ export default function App() {
     const left = activeFrame.left;
     const top = Math.round(activeFrame.top + (activeFrame.height - height) / 2);
     return { left, top, width, height };
-  }, [activeFrame, format, effectiveAspectKey]);
+  }, [fullBleed, activeFrame, format, effectiveAspectKey]);
 
   const camFrameRef = useRef(camFrame);
   useEffect(() => {
@@ -1371,7 +1519,6 @@ export default function App() {
     aeAfLockedRef.current = lockMode;
     setAeAfLocked(lockMode);
 
-    // Convert screen tap coords to <Camera>-local coordinates using fresh deviceRef
     if (deviceRef.current?.supportsFocus && cameraRef.current) {
       const localX = Math.max(0, Math.min(cf.width, clampedX - cf.left));
       const localY = Math.max(0, Math.min(cf.height, clampedY - cf.top));
@@ -2048,7 +2195,7 @@ export default function App() {
     setFlashMode((prev) => (prev === 'off' ? 'auto' : prev === 'auto' ? 'on' : 'off'));
   };
 
-  // Zero-blink native takeSnapshot for AI Composition Scan (with upright EXIF-safe crop)
+  // Zero-blink native takeSnapshot for AI Composition Scan
   const handleFindFrame = async () => {
     if (!cameraReady || !cameraRef.current || isScanning || isRecordingRef.current) return;
     Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
@@ -2141,7 +2288,7 @@ export default function App() {
     }
   };
 
-  // Full-resolution native photo capture (EXIF-safe crop + zero-reencode fast path when aspect already matches)
+  // Full-resolution native photo capture (EXIF-safe crop + zero-reencode fast path)
   const executePhotoCapture = async () => {
     if (!cameraRef.current || !cameraReady || isCapturingRef.current) return;
     isCapturingRef.current = true;
@@ -2192,7 +2339,7 @@ export default function App() {
         assetId = await saveToGallerySafe(finalUri);
       }
 
-      setRecentMedia((prev) => [{ uri: finalUri, isVideo: false, assetId }, ...prev.slice(0, 14)]);
+      setRecentMedia((prev) => [{ uri: finalUri, isVideo: false, assetId }, ...prev.slice(0, 19)]);
       thumbScaleAnim.setValue(0.7);
       Animated.spring(thumbScaleAnim, {
         toValue: 1,
@@ -2281,7 +2428,7 @@ export default function App() {
     }
   };
 
-  // Native VisionCamera Video Recording (locked 30 / 60 / 120 FPS + standard stabilization)
+  // Native VisionCamera Video Recording (locked 24 / 30 / 60 FPS + standard stabilization)
   const handleVideoToggle = async () => {
     if (!cameraRef.current || (!isRecordingRef.current && !cameraReady)) return;
 
@@ -2339,7 +2486,7 @@ export default function App() {
           console.warn('Video save error:', saveErr.message);
         }
 
-        setRecentMedia((prev) => [{ uri, isVideo: true, assetId }, ...prev.slice(0, 14)]);
+        setRecentMedia((prev) => [{ uri, isVideo: true, assetId }, ...prev.slice(0, 19)]);
         thumbScaleAnim.setValue(0.7);
         Animated.spring(thumbScaleAnim, { toValue: 1, tension: 180, friction: 13, useNativeDriver: true }).start();
       },
@@ -2385,7 +2532,6 @@ export default function App() {
     aeAfLockedRef.current = false;
     setAeAfLocked(false);
 
-    // Reset zoom to 1x so flipping from back 0.5x to front doesn't strand the zoom badge
     if (zoomRafRef.current) cancelAnimationFrame(zoomRafRef.current);
     zoomFactorRef.current = 1.0;
     setZoomFactor(1.0);
@@ -2519,16 +2665,20 @@ export default function App() {
     <View style={styles.container} {...pinchResponder.panHandlers}>
       <StatusBar barStyle="light-content" />
 
-      {/* Native AVFoundation Multi-Cam Engine sized to exact sensor ratio (zero unintended FOV crop) */}
+      {/* Native AVFoundation Multi-Cam Engine (Full-Bleed Glass by default, or True FOV via Menu Drawer) */}
       <Camera
         ref={cameraRef}
-        style={{
-          position: 'absolute',
-          left: camFrame.left,
-          top: camFrame.top,
-          width: camFrame.width,
-          height: camFrame.height,
-        }}
+        style={
+          fullBleed
+            ? StyleSheet.absoluteFill
+            : {
+                position: 'absolute',
+                left: camFrame.left,
+                top: camFrame.top,
+                width: camFrame.width,
+                height: camFrame.height,
+              }
+        }
         resizeMode="cover"
         device={device}
         format={format}
@@ -2540,6 +2690,7 @@ export default function App() {
         exposure={hardwareExposure}
         fps={effectiveFps}
         torch={device.hasTorch ? torchMode : undefined}
+        photoHdr={captureMode === 'photo' && lowLightBoost && Boolean(format?.supportsPhotoHdr)}
         lowLightBoost={lowLightBoost && Boolean(device.supportsLowLightBoost)}
         photoQualityBalance="quality"
         videoStabilizationMode={activeStabilizationMode}
@@ -2552,21 +2703,27 @@ export default function App() {
         style={[StyleSheet.absoluteFill, { backgroundColor: '#000', opacity: flashOpacityAnim, zIndex: 3 }]}
       />
 
-      {/* Translucent Top & Bottom Bars (masks 1:1 overflow cleanly) */}
+      {/* Frosted iOS-Style Translucent Glass Mask Bars (Top & Bottom) */}
       <Animated.View
         pointerEvents="none"
         style={[
           styles.translucentMaskBar,
           { top: -SCREEN_H, transform: [{ translateY: topMaskY }], zIndex: 4 },
         ]}
-      />
+      >
+        <BlurView intensity={24} tint="dark" style={StyleSheet.absoluteFill} />
+        <View style={styles.translucentMaskTint} />
+      </Animated.View>
       <Animated.View
         pointerEvents="none"
         style={[
           styles.translucentMaskBar,
           { top: 0, transform: [{ translateY: bottomMaskY }], zIndex: 4 },
         ]}
-      />
+      >
+        <BlurView intensity={24} tint="dark" style={StyleSheet.absoluteFill} />
+        <View style={styles.translucentMaskTint} />
+      </Animated.View>
 
       {/* Clipped Composition Grid + Ghost Reference Overlay */}
       <CompositionOverlay
@@ -2699,7 +2856,7 @@ export default function App() {
                 </TouchableOpacity>
                 <Text style={styles.topVideoDot}>·</Text>
                 <TouchableOpacity activeOpacity={0.7} onPress={cycleVideoFps} style={styles.topVideoChip}>
-                  <Text style={[styles.topMpText, videoFps === 120 && { color: '#FFD60A' }]}>
+                  <Text style={[styles.topMpText, videoFps === 24 && { color: '#FFD60A' }]}>
                     {videoFps}
                   </Text>
                 </TouchableOpacity>
@@ -2735,7 +2892,7 @@ export default function App() {
                 </View>
               </TouchableOpacity>
 
-              {captureMode === 'photo' && device.supportsLowLightBoost && (
+              {captureMode === 'photo' && (
                 <TouchableOpacity
                   activeOpacity={0.7}
                   onPress={() => {
@@ -3077,7 +3234,12 @@ export default function App() {
               <View style={styles.thumbMediaWrap}>
                 {lastMedia.isVideo ? (
                   <View style={styles.thumbVideoFill}>
-                    <Ionicons name="videocam" size={18} color="#FFD60A" />
+                    {lastMedia.thumbUri ? (
+                      <Image source={{ uri: lastMedia.thumbUri }} style={styles.thumbImg} />
+                    ) : null}
+                    <View style={styles.thumbPlayBadge}>
+                      <Ionicons name="play" size={14} color="#FFD60A" />
+                    </View>
                   </View>
                 ) : (
                   <Image source={{ uri: lastMedia.uri }} style={styles.thumbImg} />
@@ -3149,10 +3311,10 @@ export default function App() {
         gridType={gridType}
         levelEnabled={levelEnabled}
         lowLightBoost={lowLightBoost}
-        supportsLowLight={Boolean(device.supportsLowLightBoost)}
         hasGhost={Boolean(ghostUri)}
         coachMode={coachMode}
         autoShoot={autoShoot}
+        fullBleed={fullBleed}
         onToggleLevel={() => {
           Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
           setLevelEnabled((v) => !v);
@@ -3168,6 +3330,10 @@ export default function App() {
         onToggleAutoShoot={() => {
           Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
           setAutoShoot((v) => !v);
+        }}
+        onToggleFullBleed={() => {
+          Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
+          setFullBleed((v) => !v);
         }}
         onOpenSheet={openSubSheet}
       />
@@ -3457,7 +3623,7 @@ export default function App() {
         </BlurView>
       </Animated.View>
 
-      {/* Interactive Full-Screen Quick-Review Modal */}
+      {/* Interactive Swipeable Full-Screen Gallery & Video Modal */}
       <GalleryReviewModal
         visible={reviewOpen}
         items={recentMedia}
@@ -3483,7 +3649,11 @@ const styles = StyleSheet.create({
     left: 0,
     right: 0,
     height: SCREEN_H,
-    backgroundColor: 'rgba(10, 10, 12, 0.44)',
+    overflow: 'hidden',
+  },
+  translucentMaskTint: {
+    ...StyleSheet.absoluteFillObject,
+    backgroundColor: 'rgba(10, 10, 12, 0.34)',
   },
 
   gridFrame: { position: 'absolute', overflow: 'hidden', zIndex: 5 },
@@ -3493,10 +3663,6 @@ const styles = StyleSheet.create({
     bottom: 0,
     width: 0.75,
     backgroundColor: 'rgba(255, 255, 255, 0.46)',
-    shadowColor: '#000',
-    shadowOffset: { width: 0, height: 0 },
-    shadowOpacity: 0.3,
-    shadowRadius: 0.6,
   },
   gridLineH: {
     position: 'absolute',
@@ -3504,16 +3670,12 @@ const styles = StyleSheet.create({
     right: 0,
     height: 0.75,
     backgroundColor: 'rgba(255, 255, 255, 0.46)',
-    shadowColor: '#000',
-    shadowOffset: { width: 0, height: 0 },
-    shadowOpacity: 0.3,
-    shadowRadius: 0.6,
   },
 
   levelAnchor: { position: 'absolute', left: 0, right: 0, height: 0, alignItems: 'center', justifyContent: 'center', zIndex: 6 },
   horizonRow: { flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 10 },
   horizonSideTick: { width: 14, height: 1.1, borderRadius: 0.5 },
-  horizonCenterBar: { width: 78, height: 1.3, borderRadius: 0.6, shadowColor: '#000', shadowOffset: { width: 0, height: 0 }, shadowOpacity: 0.4, shadowRadius: 1.5 },
+  horizonCenterBar: { width: 78, height: 1.3, borderRadius: 0.6 },
   flatCrosshairWrap: { position: 'absolute', width: 34, height: 34, alignItems: 'center', justifyContent: 'center' },
   flatCrossH: { position: 'absolute', width: 28, height: 1.4, borderRadius: 0.7 },
   flatCrossV: { position: 'absolute', width: 1.4, height: 28, borderRadius: 0.7 },
@@ -3609,6 +3771,7 @@ const styles = StyleSheet.create({
   thumbMediaWrap: { flex: 1 },
   thumbImg: { width: '100%', height: '100%' },
   thumbVideoFill: { flex: 1, backgroundColor: 'rgba(28,28,30,0.9)', justifyContent: 'center', alignItems: 'center' },
+  thumbPlayBadge: { position: 'absolute', width: 22, height: 22, borderRadius: 11, backgroundColor: 'rgba(0,0,0,0.55)', justifyContent: 'center', alignItems: 'center', paddingLeft: 1.5 },
   thumbEmpty: { flex: 1 },
 
   modePillOuter: { borderRadius: 24, overflow: 'hidden' },
@@ -3624,10 +3787,10 @@ const styles = StyleSheet.create({
   drawerWrap: { position: 'absolute', bottom: 24, left: 12, right: 12, borderRadius: 36, overflow: 'hidden', zIndex: 40 },
   gridDrawerGlass: { paddingTop: 12, paddingBottom: 18, paddingHorizontal: 18, borderRadius: 36, backgroundColor: 'rgba(24, 24, 26, 0.42)', borderWidth: 0.6, borderColor: 'rgba(255,255,255,0.16)' },
   drawerHandle: { width: 34, height: 3.5, borderRadius: 2, backgroundColor: 'rgba(255,255,255,0.38)', alignSelf: 'center', marginBottom: 14 },
-  aiStripRow: { flexDirection: 'row', justifyContent: 'center', gap: 10, marginBottom: 16 },
-  aiStripChip: { flexDirection: 'row', alignItems: 'center', gap: 5, paddingHorizontal: 12, paddingVertical: 6, borderRadius: 16, backgroundColor: 'rgba(18, 18, 20, 0.48)', borderWidth: 0.6, borderColor: 'rgba(255,255,255,0.14)' },
+  aiStripRow: { flexDirection: 'row', justifyContent: 'center', gap: 8, marginBottom: 16, flexWrap: 'wrap' },
+  aiStripChip: { flexDirection: 'row', alignItems: 'center', gap: 4, paddingHorizontal: 10, paddingVertical: 6, borderRadius: 16, backgroundColor: 'rgba(18, 18, 20, 0.48)', borderWidth: 0.6, borderColor: 'rgba(255,255,255,0.14)' },
   aiStripChipActive: { backgroundColor: 'rgba(255, 214, 10, 0.14)', borderColor: 'rgba(255, 214, 10, 0.55)' },
-  aiStripText: { color: 'rgba(255,255,255,0.86)', fontSize: 10, fontWeight: '500', letterSpacing: 0.6 },
+  aiStripText: { color: 'rgba(255,255,255,0.86)', fontSize: 9.5, fontWeight: '500', letterSpacing: 0.5 },
   aiStripTextActive: { color: '#FFD60A' },
 
   gridRow: { flexDirection: 'row', justifyContent: 'space-between', marginBottom: 16 },
@@ -3673,11 +3836,13 @@ const styles = StyleSheet.create({
   reviewIconBtn: { width: 40, height: 40, borderRadius: 20, backgroundColor: 'rgba(255,255,255,0.12)', justifyContent: 'center', alignItems: 'center' },
   reviewCounterText: { color: 'rgba(255,255,255,0.85)', fontSize: 12, fontWeight: '500', letterSpacing: 1 },
   reviewCanvas: { flex: 1, justifyContent: 'center', alignItems: 'center' },
+  reviewSlide: { width: SCREEN_W, flex: 1, justifyContent: 'center', alignItems: 'center' },
   reviewZoomScroll: { width: SCREEN_W, flex: 1 },
   reviewZoomContent: { flexGrow: 1, justifyContent: 'center', alignItems: 'center' },
   reviewFullImage: { width: SCREEN_W, height: SCREEN_H * 0.68 },
+  reviewFullVideo: { width: SCREEN_W, height: SCREEN_H * 0.68 },
   reviewVideoCard: { alignItems: 'center', paddingHorizontal: 32, gap: 10 },
-  reviewVideoTitle: { color: '#FFFFFF', fontSize: 17, fontWeight: '500', marginTop: 4 },
+  reviewVideoTitle: { color: '#FFFFFF', fontSize: 17, fontWeight: '500', marginTop: 4, textAlign: 'center' },
   reviewVideoSub: { color: 'rgba(255,255,255,0.65)', fontSize: 13, textAlign: 'center', lineHeight: 18 },
   reviewStripWrap: { height: 64, paddingVertical: 6 },
   reviewStripContent: { paddingHorizontal: 18, gap: 8, alignItems: 'center' },
@@ -3685,6 +3850,7 @@ const styles = StyleSheet.create({
   reviewThumbItemActive: { borderColor: '#FFD60A', opacity: 1 },
   reviewThumbImg: { width: '100%', height: '100%' },
   reviewThumbVideo: { flex: 1, backgroundColor: 'rgba(36,36,40,0.9)', justifyContent: 'center', alignItems: 'center' },
+  reviewThumbVideoBadge: { position: 'absolute', width: 20, height: 20, borderRadius: 10, backgroundColor: 'rgba(0,0,0,0.58)', justifyContent: 'center', alignItems: 'center', paddingLeft: 1.5 },
   reviewBottomBar: { paddingTop: 12, paddingBottom: 42, paddingHorizontal: 48, flexDirection: 'row', justifyContent: 'space-around', alignItems: 'center', borderTopWidth: 0.5, borderTopColor: 'rgba(255,255,255,0.12)' },
   reviewActionBtn: { alignItems: 'center', gap: 4, paddingHorizontal: 20, paddingVertical: 6 },
   reviewActionLabel: { color: '#FFFFFF', fontSize: 11, fontWeight: '500', letterSpacing: 0.4 },

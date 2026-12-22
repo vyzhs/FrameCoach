@@ -14,11 +14,11 @@
     "expo-media-library": "~58.0.15",
     "expo-sensors": "~58.0.5",
     "expo-status-bar": "~58.0.6",
+    "expo-video": "~58.0.14",
     "react": "19.3.0",
     "react-native": "0.88.2",
-    "react-native-nitro-modules": "^0.37.2",
     "react-native-svg": "15.16.0",
-    "react-native-vision-camera": "^5.2.5"
+    "react-native-vision-camera": "4.7.3"
   },
   "scripts": {
     "start": "expo start",
